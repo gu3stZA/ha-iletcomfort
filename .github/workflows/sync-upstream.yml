@@ -65,6 +65,7 @@ jobs:
       merge: ${{ steps.up.outputs.merge }}
       needed: ${{ steps.up.outputs.needed }}
       head: ${{ steps.up.outputs.head }}
+      upstream_sha: ${{ steps.up.outputs.upstream_sha }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -129,8 +130,11 @@ jobs:
           echo "fork_tag=$base.$((highest + 1))" >> "$GITHUB_OUTPUT"
           echo "merge=$merge" >> "$GITHUB_OUTPUT"
           echo "needed=$needed" >> "$GITHUB_OUTPUT"
-          # The exact commit every later job starts from.
+          # The exact commits every later job uses: tags can move, commits cannot.
           echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "$merge" == true ]]; then
+            echo "upstream_sha=$(git rev-parse "upstream-$tag^{commit}")" >> "$GITHUB_OUTPUT"
+          fi
 
   test:
     # Runs upstream code. Read-only token, no saved credentials, no secrets.
@@ -153,12 +157,18 @@ jobs:
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           MERGE: ${{ needs.plan.outputs.merge }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.upstream_sha }}
         run: |
           if [[ "$MERGE" == true ]]; then
             git fetch --no-tags "https://github.com/$UPSTREAM.git" "+refs/tags/$TAG:refs/tags/upstream-$TAG"
+            # Merge the commit the plan saw, and refuse if the tag has moved since.
+            if [[ "$(git rev-parse "upstream-$TAG^{commit}")" != "$UPSTREAM_SHA" ]]; then
+              echo "Upstream tag $TAG moved after planning; not continuing." >&2
+              exit 1
+            fi
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git merge --no-edit -m "chore: merge upstream $TAG" "upstream-$TAG"
+            git merge --no-edit -m "chore: merge upstream $TAG" "$UPSTREAM_SHA"
           fi
           # Recorded before any project code runs, so the tests cannot change it.
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
@@ -195,6 +205,7 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
           MERGE: ${{ needs.plan.outputs.merge }}
           HEAD_SHA: ${{ needs.plan.outputs.head }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.upstream_sha }}
           TESTED_TREE: ${{ needs.test.outputs.tree }}
         run: |
           remote=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
@@ -204,9 +215,14 @@ jobs:
           fi
           if [[ "$MERGE" == true ]]; then
             git fetch --no-tags "https://github.com/$UPSTREAM.git" "+refs/tags/$TAG:refs/tags/upstream-$TAG"
+            if [[ "$(git rev-parse "upstream-$TAG^{commit}")" != "$UPSTREAM_SHA" ]]; then
+              echo "Upstream tag $TAG moved after the tests ran; not publishing." >&2
+              exit 1
+            fi
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git merge --no-edit -m "chore: merge upstream $TAG" "upstream-$TAG"
+            # Same parents as the tested merge: this branch head and this upstream commit.
+            git merge --no-edit -m "chore: merge upstream $TAG" "$UPSTREAM_SHA"
           fi
           tree=$(git rev-parse 'HEAD^{tree}')
           if [[ -z "$TESTED_TREE" || "$tree" != "$TESTED_TREE" ]]; then

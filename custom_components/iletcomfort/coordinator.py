@@ -203,6 +203,9 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
         # retained as transient-error fallback so a single cloud blip never
         # drops telemetry to unknown or resets TOTAL_INCREASING energy (#118).
         self._last_atw_subtypes: dict[int, bytes] = {}
+        # time.monotonic() of each subtype's last valid reply. A retained body
+        # older than STALE_AFTER_SECONDS is no longer reused (#118 fallback).
+        self._atw_subtype_ok_at: dict[int, float] = {}
         # Sentinel-filtered ATW 0x04 energy state from MQTT pushes (latest
         # valid value of each field). raw_frames[0x04] keeps the literal frame.
         self._atw_energy_notify: bytes | None = None
@@ -610,6 +613,7 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
                 probe.mark_supported()
                 raw = bytes(body)
                 self._last_atw_subtypes[subtype] = raw
+                self._atw_subtype_ok_at[subtype] = time.monotonic()
                 raw_frames[subtype] = raw
                 return raw
             _LOGGER.debug(
@@ -619,6 +623,19 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
                 len(body) if isinstance(body, (bytes, bytearray)) else 0,
             )
         if probe.supported is True and subtype in self._last_atw_subtypes:
+            ok_at = self._atw_subtype_ok_at.get(subtype)
+            if ok_at is not None and time.monotonic() - ok_at > STALE_AFTER_SECONDS:
+                # Too old to show as current: the values it carries go unknown
+                # until the subtype answers again.
+                _LOGGER.warning(
+                    "ATW subtype 0x%02X %s has not answered for over %d minutes; "
+                    "its values are now unknown",
+                    subtype,
+                    label,
+                    STALE_AFTER_SECONDS // 60,
+                )
+                del self._last_atw_subtypes[subtype]
+                return None
             cached = self._last_atw_subtypes[subtype]
             raw_frames[subtype] = cached
             return cached

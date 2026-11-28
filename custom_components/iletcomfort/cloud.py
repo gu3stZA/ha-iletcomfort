@@ -242,6 +242,9 @@ class DollinCloudClient:
         if filepath is None or not filepath.exists():
             return False
         try:
+            # Files saved by older versions may be readable by others.
+            if filepath.stat().st_mode & 0o077:
+                filepath.chmod(0o600)
             data = json.loads(filepath.read_text(encoding="utf-8"))
             token = data.get("access_token")
             if token:

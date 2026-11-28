@@ -206,3 +206,55 @@ async def test_diagnostics_redact_the_lan_address(hass: HomeAssistant):
     assert result["entry"]["options"][CONF_LOCAL_HOST] == "**REDACTED**"
     assert "10.0.0.5" not in json.dumps(result)
     await coord.local_transport.async_close()
+
+
+# --- review follow-ups ------------------------------------------------------------
+
+
+async def test_retained_atw_subtype_is_reused_only_within_the_grace_period(hass: HomeAssistant):
+    from custom_components.iletcomfort.capabilities import ProbeState
+
+    coord, _client = _cloud_coordinator(hass)
+    probe = ProbeState()
+    good = bytes(range(40))
+    calls = {"n": 0}
+
+    def fetcher(_code):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return good
+        raise ApiError("transient")
+
+    async def probe_once():
+        frames: dict[int, bytes] = {}
+        body = await coord._async_probe_atw_subtype(
+            label="unit parameters", subtype=0x10, min_len=10, probe=probe,
+            fetcher=fetcher, raw_frames=frames,
+        )
+        return body, frames
+
+    assert (await probe_once())[0] == good
+    body, frames = await probe_once()
+    assert body == good and frames[0x10] == good, "recent: last good body reused"
+    coord._atw_subtype_ok_at[0x10] = time.monotonic() - STALE_AFTER_SECONDS - 1
+    body, frames = await probe_once()
+    assert body is None and 0x10 not in frames, "too old: values go unknown"
+    assert probe.supported is True, "still probed next poll"
+
+
+def test_an_existing_world_readable_token_cache_is_tightened_on_load(tmp_path: Path):
+    path = tmp_path / "iletcomfort_token_x"
+    path.write_text('{"access_token": "old"}')
+    os.chmod(path, 0o644)
+    assert DollinCloudClient().load_token(path) is True
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+async def test_push_status_keeps_the_status_stream_fresh(hass: HomeAssistant):
+    """Phone-app mode has no polling; a pushed status counts as fresh."""
+    coord, _client = _cloud_coordinator(hass)
+    coord.data = make_state(ITSStatus(mode=1), ITSSensors(), sn8=coord.sn8)
+    coord._status_ok_at = time.monotonic() - STALE_AFTER_SECONDS - 1
+    coord._apply_push_status(ITSStatus(mode=1))
+    assert "status" not in coord.stale_streams()
+    coord._cancel_push_status_watchdog()
