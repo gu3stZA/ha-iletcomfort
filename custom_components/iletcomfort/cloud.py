@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
+import os
 import random as random_module
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -232,9 +235,7 @@ class DollinCloudClient:
                 pass
         data["access_token"] = self._access_token
         data["saved_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        filepath.write_text(
-            json.dumps(data, indent=2) + "\n", encoding="utf-8",
-        )
+        _write_private(filepath, json.dumps(data, indent=2) + "\n")
 
     def load_token(self, filepath: Path | None = None) -> bool:
         """Load access token from a saved file."""
@@ -325,3 +326,23 @@ class DollinCloudClient:
             f"Certificate request failed: code={result.get('code')}, "
             f"msg={result.get('msg')}"
         )
+
+
+def _write_private(filepath: Path, text: str) -> None:
+    """Replace filepath atomically with a file only its owner can read.
+
+    The token is an account credential: it must never be left readable by
+    other local users, and an interrupted write must not leave half a file.
+    """
+    fd, tmp = tempfile.mkstemp(prefix=f".{filepath.name}.", dir=filepath.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, filepath)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise

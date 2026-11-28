@@ -11,7 +11,15 @@
 # documentation edits, retries and scheduled runs do not cut duplicate releases.
 #
 # On a merge conflict or a failing test nothing is pushed: the working branch
-# stays as it was and an issue is opened in this fork. Note: GITHUB_TOKEN
+# stays as it was and an issue is opened in this fork.
+#
+# Security: upstream code is only ever run in the read-only "test" job, which
+# has no write token and keeps no credentials. Only the "release" job can
+# write, and it runs no upstream code: it repeats the merge (git runs no
+# project code for that), checks the result is byte-for-byte the tree that
+# was tested, then pushes and publishes. The release job uses the "release"
+# environment, so a required reviewer on that environment approves each
+# release before anything is written. Note: GITHUB_TOKEN
 # cannot push changes to workflow files, so if an upstream release edits
 # .github/workflows the push fails and is reported the same way (sync by hand).
 name: Sync upstream release
@@ -33,8 +41,7 @@ on:
         default: false
 
 permissions:
-  contents: write
-  issues: write
+  contents: read
 
 concurrency:
   group: sync-upstream
@@ -46,15 +53,24 @@ env:
   BRANCH: ${{ github.ref_name }}
 
 jobs:
-  sync:
+  plan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
+    outputs:
+      tag: ${{ steps.up.outputs.tag }}
+      fork_tag: ${{ steps.up.outputs.fork_tag }}
+      merge: ${{ steps.up.outputs.merge }}
+      needed: ${{ steps.up.outputs.needed }}
+      head: ${{ steps.up.outputs.head }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.BRANCH }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Find latest upstream release
         id: up
@@ -90,7 +106,7 @@ jobs:
             needed=false
             # Only the default branch publishes fork-only changes.
             if [[ "$BRANCH" == "$DEFAULT_BRANCH" ]]; then
-              git fetch --no-tags origin "refs/tags/$latest"
+              git fetch --no-tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$latest"
               previous=$(git rev-parse 'FETCH_HEAD^{commit}')
               if git diff --quiet "$previous" HEAD -- custom_components/iletcomfort hacs.json; then
                 echo "Installable files match $latest."
@@ -103,7 +119,7 @@ jobs:
             fi
           fi
           # A draft, prerelease or bare tag may already occupy the next suffix.
-          refs=$(git ls-remote --refs --tags origin "refs/tags/$base.*")
+          refs=$(git ls-remote --refs --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$base.*")
           highest=$({
             printf '%s\n' "$releases" | cut -f1
             printf '%s\n' "$refs" | sed -n 's|.*refs/tags/||p'
@@ -113,34 +129,95 @@ jobs:
           echo "fork_tag=$base.$((highest + 1))" >> "$GITHUB_OUTPUT"
           echo "merge=$merge" >> "$GITHUB_OUTPUT"
           echo "needed=$needed" >> "$GITHUB_OUTPUT"
+          # The exact commit every later job starts from.
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  test:
+    # Runs upstream code. Read-only token, no saved credentials, no secrets.
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tree: ${{ steps.merge.outputs.tree }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.plan.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Merge upstream release
-        if: steps.up.outputs.merge == 'true'
+        id: merge
         env:
-          TAG: ${{ steps.up.outputs.tag }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          MERGE: ${{ needs.plan.outputs.merge }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git merge --no-edit -m "chore: merge upstream $TAG" "upstream-$TAG"
+          if [[ "$MERGE" == true ]]; then
+            git fetch --no-tags "https://github.com/$UPSTREAM.git" "+refs/tags/$TAG:refs/tags/upstream-$TAG"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git merge --no-edit -m "chore: merge upstream $TAG" "upstream-$TAG"
+          fi
+          # Recorded before any project code runs, so the tests cannot change it.
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
       - name: Set up uv and Python
-        if: steps.up.outputs.needed == 'true'
         # Same setup as the project's own tests.yml.
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           python-version-file: .python-version
 
       - name: Run tests
-        if: steps.up.outputs.needed == 'true'
         run: |
           uv sync --locked
           uv run --no-sync pytest tests/ -q
 
-      - name: Push and publish release
-        if: steps.up.outputs.needed == 'true' && !inputs.dry_run && github.ref_name == github.event.repository.default_branch
+  release:
+    # Writes to the repository. Runs no project or upstream code.
+    needs: [plan, test]
+    if: needs.plan.outputs.needed == 'true' && !inputs.dry_run && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.plan.outputs.head }}
+          fetch-depth: 0
+
+      - name: Rebuild the tested merge and verify it
         env:
-          TAG: ${{ steps.up.outputs.tag }}
-          FORK_TAG: ${{ steps.up.outputs.fork_tag }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          MERGE: ${{ needs.plan.outputs.merge }}
+          HEAD_SHA: ${{ needs.plan.outputs.head }}
+          TESTED_TREE: ${{ needs.test.outputs.tree }}
+        run: |
+          remote=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
+          if [[ "$remote" != "$HEAD_SHA" ]]; then
+            echo "$BRANCH moved since the tests ran ($HEAD_SHA -> $remote); not publishing." >&2
+            exit 1
+          fi
+          if [[ "$MERGE" == true ]]; then
+            git fetch --no-tags "https://github.com/$UPSTREAM.git" "+refs/tags/$TAG:refs/tags/upstream-$TAG"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git merge --no-edit -m "chore: merge upstream $TAG" "upstream-$TAG"
+          fi
+          tree=$(git rev-parse 'HEAD^{tree}')
+          if [[ -z "$TESTED_TREE" || "$tree" != "$TESTED_TREE" ]]; then
+            echo "The release tree $tree is not the tested tree ${TESTED_TREE:-<none>}; not publishing." >&2
+            exit 1
+          fi
+
+      - name: Push and publish release
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          FORK_TAG: ${{ needs.plan.outputs.fork_tag }}
         run: |
           git push origin "HEAD:$BRANCH"
           git push --force-with-lease="refs/tags/$FORK_TAG:" origin "HEAD:refs/tags/$FORK_TAG"
@@ -150,10 +227,19 @@ jobs:
             --generate-notes \
             --notes "Based on upstream [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG). Tests passed in run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}."
 
+  report:
+    needs: [plan, test, release]
+    if: failure() && !inputs.dry_run
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
       - name: Report failure
-        if: failure() && !inputs.dry_run
         env:
-          TAG: ${{ steps.up.outputs.tag }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           title="Upstream sync failed for ${TAG:-latest release}"
           if gh issue list --state open --search "\"$title\" in:title" --json number -q '.[0].number' | grep -q .; then
