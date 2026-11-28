@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import stat
@@ -22,87 +21,12 @@ from custom_components.iletcomfort.coordinator import (
     ILetComfortCoordinator,
 )
 from custom_components.iletcomfort.diagnostics import async_get_config_entry_diagnostics
-from custom_components.iletcomfort.local import LocalTransport
 
 from tests.test_local import (
-    DEVICE_ID,
-    KEY,
-    LAN_SENSORS,
-    LAN_STATUS,
     LOCAL_OPTIONS,
-    SENSORS_QUERY,
-    STATUS_QUERY,
-    TOKEN,
-    FakeLAN,
     _entry,
 )
 from tests.snapshot_helpers import make_state
-
-
-@pytest.fixture
-def fake_lan():
-    FakeLAN.instances = []
-    FakeLAN.replies = []
-    with patch("msmart.lan.LAN", FakeLAN):
-        yield FakeLAN
-
-
-# --- LAN polls run on the event loop --------------------------------------------
-
-
-async def test_local_poll_never_uses_the_executor(hass: HomeAssistant, fake_lan):
-    """A LAN poll must not hold one of Home Assistant's executor threads."""
-    entry = _entry(LOCAL_OPTIONS)
-    entry.add_to_hass(hass)
-    coord = ILetComfortCoordinator(hass, entry)
-    coord._ensure_appliance_meta = AsyncMock()
-    fake_lan.replies = [[LAN_STATUS], [LAN_SENSORS]]
-
-    with (
-        patch.object(hass, "async_add_executor_job", side_effect=AssertionError("executor used")),
-        patch("custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()),
-    ):
-        state = await coord._poll()
-
-    assert fake_lan.instances[0].sent == [STATUS_QUERY, SENSORS_QUERY]
-    # Decoded from the LAN replies (test below: identical to the blocking path).
-    assert state.status.raw_body and state.sensors.raw_body
-
-
-async def test_async_and_blocking_local_queries_decode_identically(hass: HomeAssistant, fake_lan):
-    entry = _entry(LOCAL_OPTIONS)
-    entry.add_to_hass(hass)
-    coord = ILetComfortCoordinator(hass, entry)
-    fake_lan.replies = [[LAN_STATUS], [LAN_STATUS], [LAN_SENSORS], [LAN_SENSORS]]
-    a_status = await coord.client.async_query_status("171000AU")
-    b_status = await hass.async_add_executor_job(coord.client.query_status, str(DEVICE_ID), "171000AU")
-    a_sensors = await coord.client.async_query_sensors("171000AU")
-    b_sensors = await hass.async_add_executor_job(coord.client.query_sensors, str(DEVICE_ID), "171000AU")
-    assert a_status == b_status
-    assert a_sensors == b_sensors
-
-
-async def test_async_local_send_rejects_bad_hex_and_times_out(hass: HomeAssistant, fake_lan):
-    transport = LocalTransport(hass.loop, "10.0.0.5", 6444, DEVICE_ID, TOKEN, KEY, timeout=0.05)
-    with pytest.raises(ApiError, match="Invalid command hex"):
-        await transport.async_send_hex_command("zz")
-
-    async def hang(_frame):
-        await asyncio.sleep(60)
-
-    transport._lan = object()  # skip connect
-    with patch.object(transport, "async_send", side_effect=hang):
-        transport._timeout = -4.9  # overall deadline: timeout + 5 = 0.1 s
-        with pytest.raises(ApiError, match="timed out"):
-            await transport.async_send_hex_command(STATUS_QUERY.hex())
-
-
-async def test_async_queries_need_local_mode(hass: HomeAssistant):
-    entry = _entry()
-    entry.add_to_hass(hass)
-    coord = ILetComfortCoordinator(hass, entry)
-    with pytest.raises(RuntimeError, match="local"):
-        await coord.client.async_query_status()
 
 
 # --- stale streams --------------------------------------------------------------

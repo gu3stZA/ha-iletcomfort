@@ -308,18 +308,6 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
             data={**self.entry.data, CONF_KJRH120L_ZONE1_CAPABLE: True},
         )
 
-    async def _async_query(self, func: Callable[..., Any], *args: Any) -> Any:
-        """Run a client query method.
-
-        In local (LAN) mode the query runs on the event loop through the
-        transport's async API, so a slow or unreachable heat pump never holds
-        one of Home Assistant's shared executor threads. Cloud mode uses the
-        blocking HTTP client in the executor as before.
-        """
-        if self.local_transport is not None:
-            return await self.client.async_local_query(func.__name__, *args)
-        return await self.hass.async_add_executor_job(func, *args)
-
     def stale_streams(self) -> list[str]:
         """Streams whose last fresh value is older than STALE_AFTER_SECONDS."""
         now = time.monotonic()
@@ -412,7 +400,7 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
         sn8 = self.sn8
 
         try:
-            status: ITSStatus = await self._async_query(
+            status: ITSStatus = await self.hass.async_add_executor_job(
                 self.client.query_status, self.appliance_code, sn8,
             )
             self._status_degraded = False
@@ -434,7 +422,7 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
         await asyncio.sleep(2)
 
         try:
-            sensors: ITSSensors = await self._async_query(
+            sensors: ITSSensors = await self.hass.async_add_executor_job(
                 self.client.query_sensors, self.appliance_code, sn8,
             )
             self._sensors_degraded = False
@@ -581,7 +569,7 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
         if not probe.should_probe:
             return None
         try:
-            body = await self._async_query(
+            body = await self.hass.async_add_executor_job(
                 fetcher, self.appliance_code,
             )
         except AuthError:
