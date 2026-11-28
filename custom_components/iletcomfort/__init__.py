@@ -96,6 +96,7 @@ def _migrate_shared_token_file(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     if old_path.exists() and not new_path.exists():
         old_path.rename(new_path)
+        new_path.chmod(0o600)  # a token cache is a credential: owner-only
         _LOGGER.info(
             "Migrated shared token file to per-entry path: %s", new_path,
         )

@@ -103,6 +103,13 @@ OFFLINE_REPAIR_ID = "device_offline_{entry_id}"
 # cadence as the offline Repair card) warrants a single WARNING (issue #44).
 SUSTAINED_FAILURE_THRESHOLD = 5
 
+# How long one stream (status or sensors) may keep failing while the last good
+# values are shown. After this the poll fails, so entities show as unavailable
+# instead of presenting old values as current. 15 polls at the default 60 s
+# interval: well past the offline Repair card, so a flaky cloud does not flap
+# entities, but a stuck stream is visible within a quarter of an hour.
+STALE_AFTER_SECONDS = 15 * 60
+
 
 class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
     """Coordinator that polls the iLetComfort cloud API."""
@@ -184,6 +191,10 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
         self._sensors_fail_streak = 0
         self._consecutive_both_degraded = 0
         self._repair_issued = False
+        # time.monotonic() of the last fresh value of each stream (poll or
+        # push). None until the stream first succeeds.
+        self._status_ok_at: float | None = None
+        self._sensors_ok_at: float | None = None
         self._last_push_status_at: float | None = None
         self._push_status_watchdog: Callable[[], None] | None = None
         # Centralized runtime probe / capability state (#171).
@@ -192,6 +203,9 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
         # retained as transient-error fallback so a single cloud blip never
         # drops telemetry to unknown or resets TOTAL_INCREASING energy (#118).
         self._last_atw_subtypes: dict[int, bytes] = {}
+        # time.monotonic() of each subtype's last valid reply. A retained body
+        # older than STALE_AFTER_SECONDS is no longer reused (#118 fallback).
+        self._atw_subtype_ok_at: dict[int, float] = {}
         # Sentinel-filtered ATW 0x04 energy state from MQTT pushes (latest
         # valid value of each field). raw_frames[0x04] keeps the literal frame.
         self._atw_energy_notify: bytes | None = None
@@ -294,10 +308,45 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
             data={**self.entry.data, CONF_KJRH120L_ZONE1_CAPABLE: True},
         )
 
+    async def _async_query(self, func: Callable[..., Any], *args: Any) -> Any:
+        """Run a client query method.
+
+        In local (LAN) mode the query runs on the event loop through the
+        transport's async API, so a slow or unreachable heat pump never holds
+        one of Home Assistant's shared executor threads. Cloud mode uses the
+        blocking HTTP client in the executor as before.
+        """
+        if self.local_transport is not None:
+            return await self.client.async_local_query(func.__name__, *args)
+        return await self.hass.async_add_executor_job(func, *args)
+
+    def stale_streams(self) -> list[str]:
+        """Streams whose last fresh value is older than STALE_AFTER_SECONDS."""
+        now = time.monotonic()
+        return [
+            name
+            for name, at in (
+                ("status", self._status_ok_at),
+                ("sensors", self._sensors_ok_at),
+            )
+            if at is not None and now - at > STALE_AFTER_SECONDS
+        ]
+
+    def _raise_if_stale(self) -> None:
+        stale = self.stale_streams()
+        if stale:
+            raise UpdateFailed(
+                f"No fresh {' or '.join(stale)} data for over "
+                f"{STALE_AFTER_SECONDS // 60} minutes; showing the device as "
+                "unavailable until it reports again"
+            )
+
     async def _async_update_data(self) -> HeatPumpState:
         """Fetch status and sensors from the heat pump."""
         try:
             return await self._poll()
+        except UpdateFailed:
+            raise
         except AuthError:
             _LOGGER.info("Auth error during poll, re-authenticating")
             try:
@@ -307,6 +356,7 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
                 raise UpdateFailed(f"Re-auth failed: {err}") from err
         except (ApiError, Exception) as err:
             if self.data is not None:
+                self._raise_if_stale()
                 _LOGGER.warning("Poll error, using cached data: %s", err)
                 return self.data
             raise UpdateFailed(f"Error: {err}") from err
@@ -362,10 +412,11 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
         sn8 = self.sn8
 
         try:
-            status: ITSStatus = await self.hass.async_add_executor_job(
+            status: ITSStatus = await self._async_query(
                 self.client.query_status, self.appliance_code, sn8,
             )
             self._status_degraded = False
+            self._status_ok_at = time.monotonic()
             self._status_fail_streak = self._note_query_recovery(
                 "Status", self._status_fail_streak,
             )
@@ -383,10 +434,11 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
         await asyncio.sleep(2)
 
         try:
-            sensors: ITSSensors = await self.hass.async_add_executor_job(
+            sensors: ITSSensors = await self._async_query(
                 self.client.query_sensors, self.appliance_code, sn8,
             )
             self._sensors_degraded = False
+            self._sensors_ok_at = time.monotonic()
             self._sensors_fail_streak = self._note_query_recovery(
                 "Sensors", self._sensors_fail_streak,
             )
@@ -504,6 +556,8 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
             )
 
         self._update_offline_repair()
+        # Keep serving last good values for a while, but not indefinitely.
+        self._raise_if_stale()
         self._observe_kjrh120l_zone1(status)
 
         # A poll's freshly queried 0x10 counters supersede any pushed 0x04
@@ -527,7 +581,7 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
         if not probe.should_probe:
             return None
         try:
-            body = await self.hass.async_add_executor_job(
+            body = await self._async_query(
                 fetcher, self.appliance_code,
             )
         except AuthError:
@@ -559,6 +613,7 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
                 probe.mark_supported()
                 raw = bytes(body)
                 self._last_atw_subtypes[subtype] = raw
+                self._atw_subtype_ok_at[subtype] = time.monotonic()
                 raw_frames[subtype] = raw
                 return raw
             _LOGGER.debug(
@@ -568,6 +623,19 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
                 len(body) if isinstance(body, (bytes, bytearray)) else 0,
             )
         if probe.supported is True and subtype in self._last_atw_subtypes:
+            ok_at = self._atw_subtype_ok_at.get(subtype)
+            if ok_at is not None and time.monotonic() - ok_at > STALE_AFTER_SECONDS:
+                # Too old to show as current: the values it carries go unknown
+                # until the subtype answers again.
+                _LOGGER.warning(
+                    "ATW subtype 0x%02X %s has not answered for over %d minutes; "
+                    "its values are now unknown",
+                    subtype,
+                    label,
+                    STALE_AFTER_SECONDS // 60,
+                )
+                del self._last_atw_subtypes[subtype]
+                return None
             cached = self._last_atw_subtypes[subtype]
             raw_frames[subtype] = cached
             return cached
@@ -905,6 +973,7 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState]):
             # with no sensors (entities read coordinator.data.sensors); the
             # imminent first poll delivers a complete snapshot.
             return
+        self._status_ok_at = time.monotonic()  # a pushed status is fresh
         adapter = get_adapter(self.sn8)
         status = adapter.decode_status(status)
         self._observe_kjrh120l_zone1(status)
