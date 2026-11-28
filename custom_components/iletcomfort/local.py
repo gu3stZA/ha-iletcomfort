@@ -142,26 +142,6 @@ class LocalTransport:
 
     # -- async API (event loop) --
 
-    async def async_send_hex_command(self, command_hex: str) -> str:
-        """Async twin of ``send_hex_command`` for callers on the event loop.
-
-        Same validation, the same overall deadline (including the wait for
-        another in-flight frame) and the same ``ApiError`` failures, but it
-        never occupies an executor thread while the heat pump answers.
-        """
-        try:
-            frame = bytes.fromhex(command_hex)
-        except ValueError as err:
-            raise ApiError(f"Invalid command hex: {command_hex}") from err
-        try:
-            async with asyncio.timeout(self._timeout + 5):
-                reply = await self.async_send(frame)
-        except TimeoutError as err:
-            raise ApiError(
-                f"Local command to {self._host} timed out"
-            ) from err
-        return reply.hex()
-
     async def async_send(self, frame: bytes) -> bytes:
         """Send one C3 frame, (re)connecting and authenticating as needed."""
         if self._lock is None:

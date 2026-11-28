@@ -464,9 +464,23 @@ class ILetComfortClient(DollinCloudClient):
         ``ffff<ss><ss><ss>ff`` form, so the command is built via
         ``build_query_command``. Other profiles keep the standard frame.
         """
-        adapter = _adapter(sn8)
-        response_hex = self.send_hex_command(appliance_code, adapter.build_query(0x01))
-        return _parse_status(adapter, response_hex)
+        # Imported lazily to avoid a circular import (protocols imports api).
+        from .protocols import get_adapter
+
+        adapter = get_adapter(sn8)
+        command = adapter.build_query(0x01)
+        response_hex = self.send_hex_command(appliance_code, command)
+        _LOGGER.debug("query_status raw response: %s", response_hex)
+        raw = parse_hex_response(response_hex)
+        _body_type, body = extract_c3_body(raw)
+        if len(body) < STATUS_MIN_BODY_LEN:
+            raise ApiError(
+                f"Status query returned a truncated frame "
+                f"({len(body)} body bytes); device may be offline or "
+                f"unsupported. Raw: {response_hex}"
+            )
+        status = decode_its_status(body)
+        return adapter.decode_status(status)
 
     def query_sensors(
         self, appliance_code: str, sn8: str | None = None,
@@ -477,8 +491,21 @@ class ILetComfortClient(DollinCloudClient):
         rejects the standard long C3 query frame (code 1214) and needs a short
         ``ffff<ss><ss><ss>ff`` form. Unknown/None sn8 uses the standard frame.
         """
-        command = _adapter(sn8).build_query(0x02)
-        return _parse_sensors(self.send_hex_command(appliance_code, command))
+        # Imported lazily to avoid a circular import (protocols imports api).
+        from .protocols import get_adapter
+
+        command = get_adapter(sn8).build_query(0x02)
+        response_hex = self.send_hex_command(appliance_code, command)
+        _LOGGER.debug("query_sensors raw response: %s", response_hex)
+        raw = parse_hex_response(response_hex)
+        _body_type, body = extract_c3_body(raw)
+        if len(body) < SENSORS_MIN_BODY_LEN:
+            raise ApiError(
+                f"Sensors query returned a truncated frame "
+                f"({len(body)} body bytes); device may be offline or "
+                f"unsupported. Raw: {response_hex}"
+            )
+        return decode_its_sensors(body)
 
     def _query_c3_subtype(
         self,
@@ -490,158 +517,66 @@ class ILetComfortClient(DollinCloudClient):
         label: str,
     ) -> bytes:
         """Query a C3 extended subtype and validate its response header and length."""
-        response_hex = self.send_hex_command(appliance_code, build_c3_query(subtype))
-        return _parse_subtype(response_hex, expected_types, min_len, label)
-
-    # -- LAN mode, on the event loop -----------------------------------------
-    # The same queries without an executor thread: the frame goes straight to
-    # the local transport's async API. Building and decoding are shared with
-    # the blocking versions above, so both paths return identical results.
-
-    def _require_local(self) -> Any:
-        if self.local_transport is None:
-            raise RuntimeError("async queries are only available in local (LAN) mode")
-        return self.local_transport
-
-    async def async_query_status(self, sn8: str | None = None) -> ITSStatus:
-        """LAN-mode ``query_status`` that runs on the event loop."""
-        adapter = _adapter(sn8)
-        response_hex = await self._require_local().async_send_hex_command(
-            adapter.build_query(0x01)
-        )
-        return _parse_status(adapter, response_hex)
-
-    async def async_query_sensors(self, sn8: str | None = None) -> ITSSensors:
-        """LAN-mode ``query_sensors`` that runs on the event loop."""
-        response_hex = await self._require_local().async_send_hex_command(
-            _adapter(sn8).build_query(0x02)
-        )
-        return _parse_sensors(response_hex)
-
-    async def async_query_c3_subtype(
-        self,
-        subtype: int,
-        *,
-        expected_types: tuple[int, ...],
-        min_len: int,
-        label: str,
-    ) -> bytes:
-        """LAN-mode ``_query_c3_subtype`` that runs on the event loop."""
-        response_hex = await self._require_local().async_send_hex_command(
-            build_c3_query(subtype)
-        )
-        return _parse_subtype(response_hex, expected_types, min_len, label)
+        command = build_c3_query(subtype)
+        response_hex = self.send_hex_command(appliance_code, command)
+        _LOGGER.debug("%s raw response: %s", label, response_hex)
+        raw = parse_hex_response(response_hex)
+        body_type, body = extract_c3_body(raw)
+        if body_type not in expected_types or len(body) < min_len:
+            raise ApiError(
+                f"{label} returned unexpected or truncated frame "
+                f"(type=0x{body_type:02x}, {len(body)} body bytes)"
+            )
+        return bytes(body)
 
     def query_atw_unit_params(self, appliance_code: str) -> bytes:
         """Query ATW subtype 0x10 unit parameters for live telemetry (#120)."""
-        return self._query_c3_subtype(appliance_code, **_subtype_spec("query_atw_unit_params"))
+        from .model_profiles import ATW_UNIT_PARAMS_MIN_LEN, ATW_UNIT_PARAMS_SUBTYPE
+
+        return self._query_c3_subtype(
+            appliance_code,
+            ATW_UNIT_PARAMS_SUBTYPE,
+            expected_types=(ATW_UNIT_PARAMS_SUBTYPE,),
+            min_len=ATW_UNIT_PARAMS_MIN_LEN,
+            label="ATW unit_params (0x10)",
+        )
 
     def query_atw_hmi_params(self, appliance_code: str) -> bytes:
         """Query ATW subtype 0x0A HMI parameters for compressor run hours (#120)."""
-        return self._query_c3_subtype(appliance_code, **_subtype_spec("query_atw_hmi_params"))
+        from .model_profiles import ATW_HMI_PARAMS_MIN_LEN, ATW_HMI_PARAMS_SUBTYPE
+
+        return self._query_c3_subtype(
+            appliance_code,
+            ATW_HMI_PARAMS_SUBTYPE,
+            expected_types=(ATW_HMI_PARAMS_SUBTYPE,),
+            min_len=ATW_HMI_PARAMS_MIN_LEN,
+            label="ATW hmi_params (0x0A)",
+        )
 
     def query_atw_silent(self, appliance_code: str) -> bytes:
         """Query ATW subtype 0x05 Silent / Super-Silent state (#139/#188)."""
-        return self._query_c3_subtype(appliance_code, **_subtype_spec("query_atw_silent"))
+        from .model_profiles import ATW_SILENT_MIN_LEN, ATW_SILENT_SUBTYPE
+
+        return self._query_c3_subtype(
+            appliance_code,
+            ATW_SILENT_SUBTYPE,
+            expected_types=(ATW_SILENT_SUBTYPE,),
+            min_len=ATW_SILENT_MIN_LEN,
+            label="ATW silent (0x05)",
+        )
 
     def query_atw_eco(self, appliance_code: str) -> bytes:
         """Query ATW subtype 0x07 (or shared 0x05) ECO state (#139/#188)."""
-        return self._query_c3_subtype(appliance_code, **_subtype_spec("query_atw_eco"))
-
-    async def async_local_query(self, name: str, *args: Any) -> Any:
-        """Run the named query method on the event loop (LAN mode only).
-
-        ``name`` and ``args`` are those of the blocking method, e.g.
-        ``("query_status", appliance_code, sn8)``. The appliance code is not
-        needed on the LAN: the transport is bound to one device.
-        """
-        if name == "query_status":
-            return await self.async_query_status(*args[1:])
-        if name == "query_sensors":
-            return await self.async_query_sensors(*args[1:])
-        return await self.async_query_c3_subtype(**_subtype_spec(name))
-
-# -- Shared query decoding -----------------------------------------------------
-
-
-def _adapter(sn8: str | None) -> Any:
-    # Imported lazily to avoid a circular import (protocols imports api).
-    from .protocols import get_adapter
-
-    return get_adapter(sn8)
-
-
-def _parse_status(adapter: Any, response_hex: str) -> ITSStatus:
-    _LOGGER.debug("query_status raw response: %s", response_hex)
-    raw = parse_hex_response(response_hex)
-    _body_type, body = extract_c3_body(raw)
-    if len(body) < STATUS_MIN_BODY_LEN:
-        raise ApiError(
-            f"Status query returned a truncated frame "
-            f"({len(body)} body bytes); device may be offline or "
-            f"unsupported. Raw: {response_hex}"
+        from .model_profiles import (
+            ATW_ECO_MIN_LEN,
+            ATW_ECO_SUBTYPE,
+            ATW_SILENT_SUBTYPE,
         )
-    status = decode_its_status(body)
-    return adapter.decode_status(status)
 
-
-def _parse_sensors(response_hex: str) -> ITSSensors:
-    _LOGGER.debug("query_sensors raw response: %s", response_hex)
-    raw = parse_hex_response(response_hex)
-    _body_type, body = extract_c3_body(raw)
-    if len(body) < SENSORS_MIN_BODY_LEN:
-        raise ApiError(
-            f"Sensors query returned a truncated frame "
-            f"({len(body)} body bytes); device may be offline or "
-            f"unsupported. Raw: {response_hex}"
+        return self._query_c3_subtype(
+            appliance_code,
+            ATW_ECO_SUBTYPE,
+            expected_types=(ATW_ECO_SUBTYPE, ATW_SILENT_SUBTYPE),
+            min_len=ATW_ECO_MIN_LEN,
+            label="ATW eco (0x07)",
         )
-    return decode_its_sensors(body)
-
-
-def _parse_subtype(
-    response_hex: str, expected_types: tuple[int, ...], min_len: int, label: str,
-) -> bytes:
-    _LOGGER.debug("%s raw response: %s", label, response_hex)
-    raw = parse_hex_response(response_hex)
-    body_type, body = extract_c3_body(raw)
-    if body_type not in expected_types or len(body) < min_len:
-        raise ApiError(
-            f"{label} returned unexpected or truncated frame "
-            f"(type=0x{body_type:02x}, {len(body)} body bytes)"
-        )
-    return bytes(body)
-
-
-def _subtype_spec(name: str) -> dict[str, Any]:
-    """Subtype, accepted reply types, minimum length and label of an ATW query."""
-    from .model_profiles import (
-        ATW_ECO_MIN_LEN,
-        ATW_ECO_SUBTYPE,
-        ATW_HMI_PARAMS_MIN_LEN,
-        ATW_HMI_PARAMS_SUBTYPE,
-        ATW_SILENT_MIN_LEN,
-        ATW_SILENT_SUBTYPE,
-        ATW_UNIT_PARAMS_MIN_LEN,
-        ATW_UNIT_PARAMS_SUBTYPE,
-    )
-
-    specs = {
-        "query_atw_unit_params": (
-            ATW_UNIT_PARAMS_SUBTYPE, (ATW_UNIT_PARAMS_SUBTYPE,),
-            ATW_UNIT_PARAMS_MIN_LEN, "ATW unit_params (0x10)",
-        ),
-        "query_atw_hmi_params": (
-            ATW_HMI_PARAMS_SUBTYPE, (ATW_HMI_PARAMS_SUBTYPE,),
-            ATW_HMI_PARAMS_MIN_LEN, "ATW hmi_params (0x0A)",
-        ),
-        "query_atw_silent": (
-            ATW_SILENT_SUBTYPE, (ATW_SILENT_SUBTYPE,),
-            ATW_SILENT_MIN_LEN, "ATW silent (0x05)",
-        ),
-        "query_atw_eco": (
-            ATW_ECO_SUBTYPE, (ATW_ECO_SUBTYPE, ATW_SILENT_SUBTYPE),
-            ATW_ECO_MIN_LEN, "ATW eco (0x07)",
-        ),
-    }
-    subtype, expected_types, min_len, label = specs[name]
-    return {"subtype": subtype, "expected_types": expected_types, "min_len": min_len, "label": label}
