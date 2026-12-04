@@ -239,6 +239,15 @@ DIALECT_IMPORT_ALLOWLIST: dict[str, set[str]] = {
         "protocols.kjrh120l.build_kjrh120l_query",
         "protocols.kjrh120l.kjrh120l_silent_block",
     },
+    # Fork: the LAN transport matches a reply to its request the way the
+    # cloud fetcher does, including the short ATW 0x05 reply to a 0x07 ECO
+    # query, so it needs the same subtype numbers and lengths.
+    "local.py": {
+        "protocols.atw.ATW_ECO_MIN_LEN",
+        "protocols.atw.ATW_ECO_SUBTYPE",
+        "protocols.atw.ATW_SILENT_FULL_LEN",
+        "protocols.atw.ATW_SILENT_SUBTYPE",
+    },
     # The KJRH-120L DHW number and the run mode select use the dialect's
     # ranges and run-mode codes (#149).
     "number.py": {
