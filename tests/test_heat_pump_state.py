@@ -17,18 +17,18 @@ from custom_components.iletcomfort.api import (
     decode_its_status,
 )
 from custom_components.iletcomfort.binary_sensor import BINARY_SENSOR_DESCRIPTIONS
-from custom_components.iletcomfort.model_profiles import (
-    ATW_SN8,
-    KJRH120L_SN8,
-    decode_atw_status,
+from custom_components.iletcomfort.protocols.atw import decode_atw_status
+from custom_components.iletcomfort.protocols.kjrh120l import (
     decode_kjrh120l_status,
+    kjrh120l_status,
 )
+from custom_components.iletcomfort.protocols.profile import ATW_SN8, KJRH120L_SN8
 from custom_components.iletcomfort.sensor import SENSOR_DESCRIPTIONS
 from tests.kjrh120l_snapshots import KJRH120L_SNAPSHOT_A, KJRH120L_SNAPSHOT_B
 from tests.snapshot_helpers import make_state
 from tests.test_atw_unit_params import NORDIS_UNIT_PARAMS_0X10
 from tests.test_c3_basic import ROTENSO_BASELINE, _body
-from tests.test_model_profiles import (
+from tests.test_dialect_profiles import (
     ATW_PLACEHOLDER_SENSORS_BODY,
     ISSUE_11_SENSORS_BODY,
     ISSUE_11_STATUS_BODY,
@@ -61,7 +61,9 @@ def test_standard_issue11_domain_properties_match_the_standard_decode() -> None:
     assert state.odu_current == 4.0
     assert state.compressor_frequency == 51
     assert state.compressor_running is True
-    assert state.total_energy_kwh == status.total_kwh is not None
+    # The issue #11 unit does not report energy (raw 0): unknown, never 0 kWh.
+    assert state.total_energy_kwh is None
+    assert status.total_kwh is None
     assert state.compressor_run_hours == status.comp_total_run_hours is not None
     assert state.high_pressure == status.pressure_h is not None
     assert state.low_pressure == status.pressure_l is not None
@@ -90,12 +92,17 @@ def test_short_standard_status_reports_unknown_not_zero() -> None:
 
 
 def test_long_standard_status_keeps_decoded_zero() -> None:
-    """A frame that carries the fields still reports a genuine 0."""
+    """A frame that carries the fields still reports a genuine 0.
+
+    The exceptions are the cumulative counters (energy and compressor run
+    hours): raw 0 means "not reported" and stays unknown, because both sensors
+    are TOTAL_INCREASING (#234).
+    """
     state = make_state(decode_its_status(bytearray([0x01] + [0] * 49)), ITSSensors())
 
     assert state.compressor_frequency == 0
-    assert state.total_energy_kwh == 0
-    assert state.compressor_run_hours == 0
+    assert state.total_energy_kwh is None
+    assert state.compressor_run_hours is None
     assert state.high_pressure == 0
     assert state.low_pressure == 0
 
@@ -142,7 +149,7 @@ def test_kjrh120l_compressor_and_counters_are_unknown() -> None:
     assert _BY_KEY["compressor_freq"].value_fn(state) is None
     assert state.total_energy_kwh is None
     assert state.compressor_run_hours is None
-    assert state.compressor_running is False
+    assert state.compressor_running is None
 
 
 @pytest.mark.parametrize(
@@ -177,7 +184,7 @@ def test_atw_0x10_telemetry_routes_to_domain_properties() -> None:
 
     assert state.exv_opening == 480
     assert state.high_pressure == 1220
-    assert state.low_pressure is None  # 0x10 does not carry it
+    assert state.low_pressure == 2100
     assert state.water_flow_m3h == 0.61
     assert state.dc_bus_voltage == 320
     assert state.dc_current == 0
@@ -228,17 +235,17 @@ def test_silent_and_eco_routing() -> None:
 def test_zone_and_dhw_routing_per_dialect() -> None:
     dual_status = decode_kjrh120l_status(KJRH120L_SNAPSHOT_A)
     dual = make_state(dual_status, ITSSensors(), sn8=KJRH120L_SN8)
-    assert dual.zone1_target_temp == dual_status.kjrh120l_zone1_setpoint == 50.0
+    assert dual.zone1_target_temp == dual_status.kjrh120l.zone1_setpoint == 50.0
     assert dual.zone1_run_mode == "heat"
-    assert dual.zone1_power is dual_status.kjrh120l_zone1_power
-    assert dual.dhw_power is dual_status.kjrh120l_dhw_power
-    assert dual.dhw_target_temp == dual_status.kjrh120l_dhw_setpoint
+    assert dual.zone1_power is dual_status.kjrh120l.zone1_power
+    assert dual.dhw_power is dual_status.kjrh120l.dhw_power
+    assert dual.dhw_target_temp == dual_status.kjrh120l.dhw_setpoint
     assert dual.zone1_target_range is not None
 
     # Zone 1 off: the DHW setpoint sits in t5s_def (pure-DHW behavior).
     off_status = decode_kjrh120l_status(KJRH120L_SNAPSHOT_B)
     off = make_state(off_status, ITSSensors(), sn8=KJRH120L_SN8)
-    assert off_status.kjrh120l_dhw_setpoint is None
+    assert kjrh120l_status(off_status).dhw_setpoint is None
     assert off_status.t5s_def is not None
     assert off.dhw_target_temp == off_status.t5s_def
 

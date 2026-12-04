@@ -3,21 +3,56 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import hmac
 import json
-import os
+import logging
 import random as random_module
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import requests
 from cryptography.hazmat.primitives import padding as crypto_padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from .session import (
+    AuthError,
+    FileTokenStore,
+    is_login_auth_error_code,
+    is_token_rejected_code,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+
+
+def call_with_stale_retry(action: Callable[[], _T]) -> _T:
+    """Run a read ``action``; repeat it once after a stale keep-alive connection (#306).
+
+    The cloud closes an idle keep-alive connection after about 60 s, and the
+    poll interval is also about 60 s. The first request of a cycle then
+    sometimes goes out on a closed socket and fails with ``RemoteDisconnected``
+    or ``ConnectionResetError`` (``requests.ConnectionError``). ``requests``
+    drops that connection, so the second attempt opens a new one.
+
+    Use this only for reads. A SET is never repeated. A timeout is not
+    repeated either: the request can have reached the server, and a second
+    full timeout would only make the poll slower (``requests.ConnectTimeout``
+    is also a ``ConnectionError``, so it is excluded explicitly).
+    """
+    try:
+        return action()
+    except requests.Timeout:
+        raise
+    except requests.ConnectionError as err:
+        _LOGGER.debug(
+            "Stale connection on a read (%s), retrying once", type(err).__name__
+        )
+        return action()
 
 # ---------------------------------------------------------------------------
 # App constants extracted from the iLetComfort iOS binary
@@ -30,10 +65,11 @@ CLIENT_SECRET = "35b965531383ce9f37f829a19712bf3a"
 ENCRYPT_KEY = "4dbc9ff6c15944d78eebb581c2b23de3"
 APP_ID = "8010"
 API_BASE = "https://us.dollin.net"
-
-
-class AuthError(Exception):
-    """Authentication or authorization error."""
+#: User-Agent of the iLetComfort iOS app. The energy probe script uses it too.
+APP_USER_AGENT = (
+    "iLetComfort/1.6.4 (com.btri.OEMPlus; build:308; iOS 26.3.0) "
+    "Alamofire/5.5.0"
+)
 
 
 class ApiError(Exception):
@@ -87,6 +123,40 @@ def sign_v1(json_body: str, *, use_iot_key: bool = False) -> tuple[str, str]:
     return signature, random_value
 
 
+def build_v1_headers(
+    sign_hex: str,
+    random_value: str,
+    *,
+    now: float | None = None,
+    rand: float | None = None,
+) -> dict[str, str]:
+    """Return the Dollin v1 request headers for a signature from :func:`sign_v1`.
+
+    The v1 client and the energy client (``energy_cloud.py``) use this one
+    header set. ``now`` (epoch seconds) and ``rand`` set the clock and the
+    random value for tests; the defaults are the current time and a new
+    random value.
+    """
+    timestamp = time.time() if now is None else now
+    rand_value = random_module.random() if rand is None else rand
+    return {
+        "random": random_value,
+        "src": "20",
+        "appid": APP_ID,
+        "language": "en_US",
+        "clienttype": "2",
+        "appvnum": "1.6.4",
+        "stamp": time.strftime("%Y%m%d%H%M%S", time.localtime(timestamp)),
+        "deviceid": hashlib.sha256(
+            f"iletcomfort-py-{int(timestamp)}".encode()
+        ).hexdigest()[:32].upper(),
+        "sign": sign_hex,
+        "reqid": hashlib.md5(
+            f"{timestamp}-{rand_value}".encode()
+        ).hexdigest(),
+    }
+
+
 def encrypt_password(plaintext_password: str) -> str:
     """Encrypt a plaintext password for the Dollin v1 login API."""
     password_hash_hex = hashlib.sha256(plaintext_password.encode("utf-8")).hexdigest()
@@ -131,10 +201,7 @@ class DollinCloudClient:
         self._session = requests.Session()
         self._session.headers.update({
             "Content-Type": "application/json",
-            "User-Agent": (
-                "iLetComfort/1.6.4 (com.btri.OEMPlus; build:308; iOS 26.3.0) "
-                "Alamofire/5.5.0"
-            ),
+            "User-Agent": APP_USER_AGENT,
             "language": "en_US",
         })
 
@@ -164,24 +231,7 @@ class DollinCloudClient:
         json_body = json.dumps(body_dict, separators=(",", ":"))
         sign_hex, random_value = sign_v1(json_body, use_iot_key=use_iot_key)
 
-        stamp = time.strftime("%Y%m%d%H%M%S")
-
-        headers = {
-            "random": random_value,
-            "src": "20",
-            "appid": APP_ID,
-            "language": "en_US",
-            "clienttype": "2",
-            "appvnum": "1.6.4",
-            "stamp": stamp,
-            "deviceid": hashlib.sha256(
-                f"iletcomfort-py-{int(time.time())}".encode()
-            ).hexdigest()[:32].upper(),
-            "sign": sign_hex,
-            "reqid": hashlib.md5(
-                f"{time.time()}-{random_module.random()}".encode()
-            ).hexdigest(),
-        }
+        headers = build_v1_headers(sign_hex, random_value)
 
         if include_access_token:
             headers["accessToken"] = self._access_token or ""
@@ -218,8 +268,8 @@ class DollinCloudClient:
         result = response.json()
 
         code = result.get("code")
-        if code in (14005, 12001):
-            raise AuthError("Access token expired or invalid.")
+        if is_token_rejected_code(code):
+            raise AuthError("Access token expired or invalid.", code=code)
 
         return result
 
@@ -227,31 +277,16 @@ class DollinCloudClient:
         """Save the access token to a JSON file."""
         if filepath is None:
             return
-        data: dict[str, Any] = {}
-        if filepath.exists():
-            try:
-                data = json.loads(filepath.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                pass
-        data["access_token"] = self._access_token
-        data["saved_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        _write_private(filepath, json.dumps(data, indent=2) + "\n")
+        FileTokenStore(filepath).save(self._access_token)
 
     def load_token(self, filepath: Path | None = None) -> bool:
         """Load access token from a saved file."""
-        if filepath is None or not filepath.exists():
+        if filepath is None:
             return False
-        try:
-            # Files saved by older versions may be readable by others.
-            if filepath.stat().st_mode & 0o077:
-                filepath.chmod(0o600)
-            data = json.loads(filepath.read_text(encoding="utf-8"))
-            token = data.get("access_token")
-            if token:
-                self._access_token = token
-                return True
-        except (json.JSONDecodeError, OSError, KeyError):
-            pass
+        token = FileTokenStore(filepath).load()
+        if token is not None:
+            self._access_token = token
+            return True
         return False
 
     def login(
@@ -274,15 +309,18 @@ class DollinCloudClient:
 
         code = result.get("code")
         msg = f"Login failed: code={code}, msg={result.get('msg')}"
-        if isinstance(code, int) and 14000 <= code < 15000:
-            raise AuthError(msg)
+        if is_login_auth_error_code(code):
+            raise AuthError(msg, code=code)
         raise ApiError(msg)
 
     def list_appliances(self) -> list[dict[str, Any]]:
         """List all appliances linked to the account."""
-        result = self._v2_request(
-            "/midea/open/business/v1/appliance/list",
-            {"queryAuth": True},
+        # A read on the shared session: repeat once after a stale connection (#306).
+        result = call_with_stale_retry(
+            lambda: self._v2_request(
+                "/midea/open/business/v1/appliance/list",
+                {"queryAuth": True},
+            )
         )
         if result.get("code") == 0:
             return result.get("data", [])
@@ -291,10 +329,26 @@ class DollinCloudClient:
             f"msg={result.get('msg')}"
         )
 
+    def query_hex_command(
+        self, appliance_code: str, command_hex: str,
+    ) -> str:
+        """Send a read-only query; repeat it once after a stale connection (#306).
+
+        Only queries go through this method. Writes use
+        :meth:`send_hex_command`, which is never repeated.
+        """
+        return call_with_stale_retry(
+            lambda: self.send_hex_command(appliance_code, command_hex)
+        )
+
     def send_hex_command(
         self, appliance_code: str, command_hex: str,
     ) -> str:
-        """Send a raw hex command to an appliance and return the response hex."""
+        """Send a raw hex command to an appliance and return the response hex.
+
+        No retry: a SET must reach the device at most once. Reads use
+        :meth:`query_hex_command`.
+        """
         result = self._v2_request(
             "/midea/open/business/v1/appliance/control/hexadecimal",
             {
@@ -325,27 +379,10 @@ class DollinCloudClient:
                 endpoint=str(data["endpoint"]),
                 port=int(data["port"]),
             )
+        code = result.get("code")
+        if is_token_rejected_code(code):
+            raise AuthError("Access token expired or invalid.", code=code)
         raise ApiError(
-            f"Certificate request failed: code={result.get('code')}, "
+            f"Certificate request failed: code={code}, "
             f"msg={result.get('msg')}"
         )
-
-
-def _write_private(filepath: Path, text: str) -> None:
-    """Replace filepath atomically with a file only its owner can read.
-
-    The token is an account credential: it must never be left readable by
-    other local users, and an interrupted write must not leave half a file.
-    """
-    fd, tmp = tempfile.mkstemp(prefix=f".{filepath.name}.", dir=filepath.parent)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, filepath)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-        raise

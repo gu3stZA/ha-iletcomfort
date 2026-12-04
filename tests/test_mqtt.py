@@ -19,8 +19,10 @@ from custom_components.iletcomfort.mqtt import (
     push_topics,
     ILetComfortPushClient,
 )
-from custom_components.iletcomfort.protocols import HeatPumpState
+from custom_components.iletcomfort.protocols import HeatPumpState, flatten_status
+from custom_components.iletcomfort.protocols.atw import atw_features
 from tests.snapshot_helpers import make_state
+from tests.push_helpers import push_energy, push_status
 
 # A real C3 subtype-0x01 status push captured on hardware (issue #55). The
 # device publishes on us/midea/dev/<code>; the payload wraps the C3 frame hex
@@ -175,7 +177,131 @@ def fake_paho(monkeypatch):
 
     import custom_components.iletcomfort.mqtt as mod
     monkeypatch.setattr(mod.mqtt, "Client", FakeClient)
+
+    # The fake credentials are not real PEM, so the context builder is
+    # replaced; test_build_tls_context_* covers the real builder.
+    def fake_build_tls_context(cert_path, key_path):
+        created["tls_paths"] = (cert_path, key_path)
+        return created.setdefault("tls_context", object())
+
+    monkeypatch.setattr(mod, "build_tls_context", fake_build_tls_context)
     return created
+
+
+def _write_self_signed_credentials(tmp_path) -> tuple[str, str]:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = tmp_path / "client.crt"
+    key_path = tmp_path / "client.key"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+    )
+    return str(cert_path), str(key_path)
+
+
+def test_build_tls_context_verifies_server_and_requires_tls12(tmp_path):
+    """The broker context works without ssl.PROTOCOL_TLSv1_2 (Python 3.14).
+
+    It must keep server verification, the hostname check and TLS 1.2 only.
+    TLS 1.3 would report a rejected client certificate after connect()
+    returns, which breaks the certificate rotation rollback.
+    """
+    import ssl
+
+    from custom_components.iletcomfort.mqtt import build_tls_context
+
+    cert_path, key_path = _write_self_signed_credentials(tmp_path)
+
+    context = build_tls_context(cert_path, key_path)
+
+    assert context.protocol == ssl.PROTOCOL_TLS_CLIENT
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert context.maximum_version == ssl.TLSVersion.TLSv1_2
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    # The system CA store is loaded (the broker certificate must verify).
+    assert context.cert_store_stats()["x509_ca"] > 0
+
+
+def test_real_paho_client_keeps_the_hostname_check(tmp_path):
+    """paho must not turn the hostname check off after tls_set_context."""
+    import paho.mqtt.client as paho_client
+
+    from custom_components.iletcomfort.mqtt import build_tls_context
+
+    cert_path, key_path = _write_self_signed_credentials(tmp_path)
+    context = build_tls_context(cert_path, key_path)
+    api_version = getattr(paho_client, "CallbackAPIVersion", None)
+    client = (
+        paho_client.Client(api_version.VERSION2)
+        if api_version is not None
+        else paho_client.Client()  # paho 1.6
+    )
+
+    client.tls_set_context(context)
+
+    assert context.check_hostname is True
+
+
+def test_build_tls_context_does_not_use_removed_tls12_constant(
+    tmp_path, monkeypatch
+):
+    """Regression: no dependency on the deprecated per-version constant."""
+    import ssl
+
+    from custom_components.iletcomfort.mqtt import build_tls_context
+
+    monkeypatch.delattr(ssl, "PROTOCOL_TLSv1_2", raising=False)
+    cert_path, key_path = _write_self_signed_credentials(tmp_path)
+
+    assert build_tls_context(cert_path, key_path).check_hostname is True
+
+
+def test_build_tls_context_loads_the_client_certificate(tmp_path):
+    """An invalid client certificate is an error, not ignored."""
+    import ssl
+
+    from custom_components.iletcomfort.mqtt import build_tls_context
+
+    bad = tmp_path / "bad.pem"
+    bad.write_text("not a certificate", encoding="utf-8")
+
+    with pytest.raises(ssl.SSLError):
+        build_tls_context(str(bad), str(bad))
+
+
+async def test_push_client_connects_with_the_built_tls_context(hass, fake_paho):
+    api = MagicMock()
+    api.create_app_cert.return_value = _cert()
+    client = ILetComfortPushClient(
+        hass, api, region="us", appliance_code="APPL1",
+        on_status=lambda status: None, on_connected_change=lambda up: None,
+    )
+
+    await client.async_start()
+
+    fake = fake_paho["client"]
+    assert fake.tls_args is fake_paho["tls_context"]
+    cert_path, key_path = fake_paho["tls_paths"]
+    assert cert_path.endswith("client.crt")
+    assert key_path.endswith("client.key")
+    await client.async_stop()
 
 
 async def test_push_client_subscribes_to_own_topics_on_connect(hass, fake_paho):
@@ -248,6 +374,199 @@ async def test_push_client_debug_logs_unhandled_scoped_command_frame(
     assert "message_type='control'" in caplog.text
     assert "command_hex=aa0bc3000000000000020101" in caplog.text
     assert "APPL1" not in caplog.text
+
+
+async def test_push_client_masks_the_atw_0x10_serial_in_debug_log(
+    hass, fake_paho, caplog
+):
+    """An ATW 0x10 reply on the push topic must not log the unit serial."""
+    import logging
+
+    from tests.test_atw_unit_params import (
+        FAKE_ATW_SERIAL,
+        NORDIS_UNIT_PARAMS_0X10_FULL,
+    )
+
+    api = MagicMock()
+    api.create_app_cert.return_value = _cert()
+    client = ILetComfortPushClient(
+        hass,
+        api,
+        region="eu",
+        appliance_code="APPL1",
+        on_status=lambda *_: None,
+        on_connected_change=lambda *_: None,
+    )
+    body = NORDIS_UNIT_PARAMS_0X10_FULL
+    frame = bytes([0xAA, len(body) + 10, 0xC3, 0, 0, 0, 0, 0, 0, 0x03]) + body
+    frame += bytes([(~sum(frame[1:]) + 1) & 0xFF])
+    payload = json.dumps(
+        {"messageType": "status", "data": {"commandHex": frame.hex()}}
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        await client.async_start()
+        fake_paho["client"].fire_connect()
+        fake_paho["client"].fire_message("eu/midea/dev/APPL1", payload)
+
+    assert "unhandled scoped frame" in caplog.text
+    assert FAKE_ATW_SERIAL.hex() not in caplog.text
+    assert body[:96].hex() in caplog.text
+    await client.async_stop()
+
+
+async def test_push_client_masks_the_kjr86t3_serial_in_debug_log(
+    hass, fake_paho, caplog
+):
+    """#130: a table 1000 reply on the push topic must not log the unit serial."""
+    import logging
+
+    from tests.test_kjr86t3 import FAKE_SERIAL, ISSUE130_TABLE_1000
+
+    api = MagicMock()
+    api.create_app_cert.return_value = _cert()
+    client = ILetComfortPushClient(
+        hass,
+        api,
+        region="eu",
+        appliance_code="APPL1",
+        on_status=lambda *_: None,
+        on_connected_change=lambda *_: None,
+    )
+    frame = bytes([0xAA, 0xEB, 0xC3, 0, 0, 0, 0, 0, 0, 0x03]) + ISSUE130_TABLE_1000
+    frame += bytes([(~sum(frame[1:]) + 1) & 0xFF])
+    payload = json.dumps(
+        {"messageType": "status", "data": {"commandHex": frame.hex()}}
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        await client.async_start()
+        fake_paho["client"].fire_connect()
+        fake_paho["client"].fire_message("eu/midea/dev/APPL1", payload)
+
+    assert "unhandled scoped frame" in caplog.text
+    assert FAKE_SERIAL.hex() not in caplog.text
+    assert b"V10".hex() in caplog.text
+    await client.async_stop()
+
+
+def _issue129_real_energy_frame_hex() -> str:
+    """Real 0x04 push body from the #129 diagnostics (v0.33.3), as a full frame.
+
+    The body is 175 bytes, so the frame is 186 bytes and the length byte 0xb9
+    is correct. (``HYUNDAI_MQTT_0X04_HEX`` was copied from an issue comment
+    and has a longer zero run, so it is not byte-exact.)
+    """
+    body = bytes.fromhex(
+        "04000000374a00007e0b012f1e3230ffff01"
+        + "00" * 138
+        + "ed" + "00" * 15 + "1e0000"
+    )
+    assert len(body) == 175
+    frame = bytes([0xAA, 0xB9, 0xC3, 0, 0, 0, 0, 0, 0, 0x04]) + body
+    return (frame + bytes([(~sum(frame[1:]) + 1) & 0xFF])).hex()
+
+
+async def test_push_client_debug_logs_handled_frames_with_retain_flag(
+    hass, fake_paho, caplog
+):
+    """Each applied push frame is logged with the MQTT retain flag (#129)."""
+    import logging
+
+    api = MagicMock()
+    api.create_app_cert.return_value = _cert()
+    client = ILetComfortPushClient(
+        hass,
+        api,
+        region="eu",
+        appliance_code="APPL1",
+        on_status=lambda *_: None,
+        on_energy=lambda *_: None,
+        on_connected_change=lambda *_: None,
+    )
+    energy_hex = _issue129_real_energy_frame_hex()
+
+    with caplog.at_level(logging.DEBUG):
+        await client.async_start()
+        transport = fake_paho["client"]
+        transport.fire_connect()
+        retained = MagicMock()
+        retained.payload = json.dumps(
+            {"messageType": "status", "data": {"commandHex": energy_hex}}
+        ).encode()
+        retained.retain = True
+        transport.on_message(transport, None, retained)
+        live = MagicMock()
+        live.payload = _push_payload().encode()
+        live.retain = False
+        transport.on_message(transport, None, live)
+
+    assert f"kind=energy retain=True command_hex={energy_hex}" in caplog.text
+    assert (
+        f"kind=status retain=False command_hex={LIVE_C3_COMMAND_HEX.lower()}"
+        in caplog.text
+    )
+    assert "unhandled scoped frame" not in caplog.text
+    assert "APPL1" not in caplog.text
+    await client.async_stop()
+
+
+async def test_push_frame_log_normalises_paho16_int_retain_and_comma_hex(
+    hass, fake_paho, caplog
+):
+    """paho 1.6 gives retain as an int; a comma-separated frame is still logged."""
+    import logging
+
+    api = MagicMock()
+    api.create_app_cert.return_value = _cert()
+    client = ILetComfortPushClient(
+        hass,
+        api,
+        region="eu",
+        appliance_code="APPL1",
+        on_status=lambda *_: None,
+        on_connected_change=lambda *_: None,
+    )
+    comma_hex = ",".join(
+        LIVE_C3_COMMAND_HEX[i : i + 2] for i in range(0, len(LIVE_C3_COMMAND_HEX), 2)
+    )
+    with caplog.at_level(logging.DEBUG):
+        await client.async_start()
+        transport = fake_paho["client"]
+        transport.fire_connect()
+        msg = MagicMock()
+        msg.payload = _push_payload(comma_hex).encode()
+        msg.retain = 1
+        transport.on_message(transport, None, msg)
+
+    assert (
+        f"kind=status retain=True command_hex={LIVE_C3_COMMAND_HEX.lower()}"
+        in caplog.text
+    )
+    await client.async_stop()
+
+
+async def test_push_frame_log_does_not_invent_a_retain_flag(hass, fake_paho, caplog):
+    """A message object without a real retain flag logs retain=None."""
+    import logging
+
+    api = MagicMock()
+    api.create_app_cert.return_value = _cert()
+    client = ILetComfortPushClient(
+        hass,
+        api,
+        region="eu",
+        appliance_code="APPL1",
+        on_status=lambda *_: None,
+        on_connected_change=lambda *_: None,
+    )
+    with caplog.at_level(logging.DEBUG):
+        await client.async_start()
+        fake_paho["client"].fire_connect()
+        fake_paho["client"].fire_message("eu/midea/dev/APPL1", _push_payload())
+
+    assert "kind=status retain=None command_hex=aa" in caplog.text
+    await client.async_stop()
 
 
 async def test_push_client_reports_disconnect(hass, fake_paho):
@@ -425,7 +744,7 @@ def test_decode_push_energy_payload_hyundai_issue129():
 
 
 async def test_push_client_dispatches_0x04_energy_callback(hass, fake_paho):
-    received_energy: list[bytes] = []
+    received_energy: list[tuple[bytes, bool]] = []
     api = MagicMock()
     api.create_app_cert.return_value = _cert()
     client = ILetComfortPushClient(
@@ -434,7 +753,7 @@ async def test_push_client_dispatches_0x04_energy_callback(hass, fake_paho):
         region="eu",
         appliance_code="APPL1",
         on_status=lambda *_: None,
-        on_energy=received_energy.append,
+        on_energy=lambda body, retain: received_energy.append((body, retain)),
         on_connected_change=lambda *_: None,
     )
     await client.async_start()
@@ -443,14 +762,21 @@ async def test_push_client_dispatches_0x04_energy_callback(hass, fake_paho):
     msg.payload = json.dumps(
         {"messageType": "status", "data": {"commandHex": HYUNDAI_MQTT_0X04_HEX}}
     ).encode()
+    msg.retain = False
+    client._on_message(client._mqtt, None, msg)
+    # paho 1.6 gives the retain flag as an int.
+    msg.retain = 1
+    client._on_message(client._mqtt, None, msg)
+    # An unknown flag counts as not retained.
+    msg.retain = None
     client._on_message(client._mqtt, None, msg)
 
-    assert len(received_energy) == 1
-    assert received_energy[0][0] == 0x04
+    assert [retain for _, retain in received_energy] == [False, True, False]
+    assert received_energy[0][0][0] == 0x04
     await client.async_stop()
 
 
-async def test_coordinator_apply_push_energy_records_push_and_overlays_atw(
+async def test_coordinator_push_energy_records_push_and_overlays_atw(
     hass,
 ):
     from custom_components.iletcomfort.api import ITSSensors
@@ -463,7 +789,8 @@ async def test_coordinator_apply_push_energy_records_push_and_overlays_atw(
         REGION_EU,
     )
     from custom_components.iletcomfort.coordinator import ILetComfortCoordinator
-    from custom_components.iletcomfort.model_profiles import ATW_SN8, decode_atw_status
+    from custom_components.iletcomfort.protocols.atw import decode_atw_status
+    from custom_components.iletcomfort.protocols.profile import ATW_SN8
     from custom_components.iletcomfort.mqtt import decode_push_energy_payload
     from custom_components.iletcomfort.sensor import SENSOR_DESCRIPTIONS
     from unittest.mock import patch
@@ -498,7 +825,7 @@ async def test_coordinator_apply_push_energy_records_push_and_overlays_atw(
         json.dumps({"messageType": "status", "data": {"commandHex": HYUNDAI_MQTT_0X04_HEX}})
     )
     assert energy_body is not None
-    coord._apply_push_energy(energy_body)
+    push_energy(coord, energy_body)
 
     assert coord._last_push_status_at is not None
     # ATW has no periodic status cadence, so no heartbeat watchdog is armed (#129).
@@ -517,7 +844,7 @@ async def test_coordinator_apply_push_energy_records_push_and_overlays_atw(
             "01 0c 15 90 03 03 28 1e 32 30 41 23 19 05 37 19 19 05 3c 22 3c 14 32 00 80"
         )
     )
-    coord._apply_push_status(next_0x01)
+    push_status(coord, next_0x01)
     assert coord.data.status.total_kwh == 14126
     assert coord.data.status.total_thermal_kwh == 32181
     assert coord.data.sensors.t4_temp == 0.0
@@ -525,14 +852,14 @@ async def test_coordinator_apply_push_energy_records_push_and_overlays_atw(
     # Negative outdoor temp (0xFB -> -5.0 °C) and 0x7F disconnected sentinel / 0xFFFFFFFF guard.
     neg_body = bytearray(energy_body)
     neg_body[10] = 0xFB
-    coord._apply_push_energy(bytes(neg_body))
+    push_energy(coord, bytes(neg_body))
     assert coord.data.sensors.t4_temp == -5.0
 
     sentinel_body = bytearray(energy_body)
     sentinel_body[2:6] = b"\xff\xff\xff\xff"
     sentinel_body[6:10] = b"\x00\x00\x00\x00"
     sentinel_body[10] = 0x7F
-    coord._apply_push_energy(bytes(sentinel_body))
+    push_energy(coord, bytes(sentinel_body))
     assert coord.data.status.total_kwh == 14126
     assert coord.data.status.total_thermal_kwh == 32181
     assert coord.data.sensors.t4_temp == -5.0
@@ -603,7 +930,7 @@ def _polled_atw_snapshot(
     0x05 frame (Silent Level 1 on), as one real poll would see them.
     """
     from custom_components.iletcomfort.api import decode_its_sensors
-    from custom_components.iletcomfort.model_profiles import (
+    from custom_components.iletcomfort.protocols.atw import (
         apply_atw_eco,
         apply_atw_hmi_params,
         apply_atw_silent,
@@ -674,26 +1001,28 @@ _OVERLAY_SENSOR_FIELDS = (
 
 async def test_atw_status_push_keeps_subtype_overlays_issue225(hass):
     """A 0x01 push keeps counters, run hours, Silent and ECO from retained frames."""
-    from custom_components.iletcomfort.model_profiles import decode_atw_status
+    from custom_components.iletcomfort.protocols.atw import decode_atw_status
 
     coord = _atw_phone_app_coordinator(hass)
     coord.data = _polled_atw_snapshot()
     before_status = coord.data.status
-    before_sensors = coord.data.sensors
+    before_flat = flatten_status(before_status)
     for field in _RETAINED_STATUS_FIELDS + _INSTANT_0X10_STATUS_FIELDS:
-        assert getattr(before_status, field) is not None, field
-    assert before_status.atw_silent_level == 1
+        assert before_flat[field] is not None, field
+    assert before_status.atw.silent_level == 1
 
-    coord._apply_push_status(decode_atw_status(_ATW_STATUS_SILENT_ON))
+    push_status(coord, decode_atw_status(_ATW_STATUS_SILENT_ON))
 
     after = coord.data
+    after_flat = flatten_status(after.status)
     for field in _RETAINED_STATUS_FIELDS:
-        assert getattr(after.status, field) == getattr(before_status, field), field
-    assert after.status.atw_silent_mode is True
-    assert after.status.atw_silent_level == 1
-    assert after.status.atw_silent_super_selected is False
+        assert after_flat[field] == before_flat[field], field
+    assert after.status.atw.silent_mode is True
+    assert after.status.atw.silent_level == 1
+    assert after.status.atw.silent_super_selected is False
+    # Live 0x10 sensor fields from the setup poll go unknown on push (#372).
     for field in _OVERLAY_SENSOR_FIELDS:
-        assert getattr(after.sensors, field) == getattr(before_sensors, field), field
+        assert getattr(after.sensors, field) is None, field
     assert after.has_atw_0x10 is True
 
     coord._cancel_push_status_watchdog()
@@ -702,14 +1031,14 @@ async def test_atw_status_push_keeps_subtype_overlays_issue225(hass):
 
 async def test_atw_status_push_does_not_freeze_instant_0x10_values_issue225(hass):
     """Compressor/pressure values from the setup poll go unknown on push (as main)."""
-    from custom_components.iletcomfort.model_profiles import decode_atw_status
+    from custom_components.iletcomfort.protocols.atw import decode_atw_status
 
     coord = _atw_phone_app_coordinator(hass)
     coord.data = _polled_atw_snapshot()
 
     polled = coord.data.status
     pushed = decode_atw_status(_ATW_STATUS_SILENT_ON)
-    coord._apply_push_status(pushed)
+    push_status(coord, pushed)
 
     # Instantaneous fields are exactly what the pushed 0x01 decode produces
     # (None: not in the frame), never the poll's value.
@@ -735,7 +1064,7 @@ async def test_atw_status_push_updates_status_fields_and_keeps_overlays_issue225
     hass,
 ):
     """Pushed 0x01 values win while counter/ECO overlays persist."""
-    from custom_components.iletcomfort.model_profiles import decode_atw_status
+    from custom_components.iletcomfort.protocols.atw import decode_atw_status
 
     coord = _atw_phone_app_coordinator(hass)
     coord.data = _polled_atw_snapshot()
@@ -743,7 +1072,7 @@ async def test_atw_status_push_updates_status_fields_and_keeps_overlays_issue225
 
     pushed = bytearray(_ATW_STATUS_SILENT_ON)
     pushed[1] = 0x0C  # Zone-1 power off
-    coord._apply_push_status(decode_atw_status(bytes(pushed)))
+    push_status(coord, decode_atw_status(bytes(pushed)))
 
     after = coord.data.status
     assert after.raw_body == bytes(pushed)
@@ -751,8 +1080,8 @@ async def test_atw_status_push_updates_status_fields_and_keeps_overlays_issue225
     assert after.mode != before.mode
     assert after.total_kwh == before.total_kwh
     assert after.comp_total_run_hours == before.comp_total_run_hours
-    assert after.atw_silent_level == before.atw_silent_level
-    assert after.atw_eco_mode == before.atw_eco_mode
+    assert after.atw.silent_level == before.atw.silent_level
+    assert after.atw.eco_mode == before.atw.eco_mode
 
     coord._cancel_push_status_watchdog()
     await coord.async_shutdown()
@@ -760,24 +1089,24 @@ async def test_atw_status_push_updates_status_fields_and_keeps_overlays_issue225
 
 async def test_atw_status_push_silent_off_overrides_retained_0x05_issue225(hass):
     """Silent turned off in the app: the 0x01 bit wins over the setup 0x05."""
-    from custom_components.iletcomfort.model_profiles import decode_atw_status
+    from custom_components.iletcomfort.protocols.atw import decode_atw_status
 
     coord = _atw_phone_app_coordinator(hass)
     coord.data = _polled_atw_snapshot()
-    assert coord.data.status.atw_silent_level == 1
+    assert coord.data.status.atw.silent_level == 1
 
     off = _with_silent_bit(_ATW_STATUS_SILENT_ON, False)
-    coord._apply_push_status(decode_atw_status(off))
+    push_status(coord, decode_atw_status(off))
     status = coord.data.status
     assert status.c3_basic.silent_mode is False
-    assert status.atw_silent_mode is False
-    assert status.atw_silent_level == 0
-    assert status.atw_silent_super_selected is False
+    assert status.atw.silent_mode is False
+    assert status.atw.silent_level == 0
+    assert status.atw.silent_super_selected is False
 
     # Turned back on in the app: the retained 0x05 level applies again.
-    coord._apply_push_status(decode_atw_status(_ATW_STATUS_SILENT_ON))
-    assert coord.data.status.atw_silent_mode is True
-    assert coord.data.status.atw_silent_level == 1
+    push_status(coord, decode_atw_status(_ATW_STATUS_SILENT_ON))
+    assert coord.data.status.atw.silent_mode is True
+    assert coord.data.status.atw.silent_level == 1
 
     coord._cancel_push_status_watchdog()
     await coord.async_shutdown()
@@ -785,21 +1114,21 @@ async def test_atw_status_push_silent_off_overrides_retained_0x05_issue225(hass)
 
 async def test_atw_status_push_silent_off_keeps_super_selected_issue225(hass):
     """0x05 bit 3 (Super Silent selected) is retained even when Silent is off."""
-    from custom_components.iletcomfort.model_profiles import decode_atw_status
+    from custom_components.iletcomfort.protocols.atw import decode_atw_status
 
     super_on = bytearray(_corpus_frame("atw_airwell_split_silent_eco_issue139", "0x05"))
     super_on[1] = 0x09  # on + Super Silent
     coord = _atw_phone_app_coordinator(hass)
     coord.data = _polled_atw_snapshot(silent_frame=bytes(super_on))
-    assert coord.data.status.atw_silent_level == 2
+    assert coord.data.status.atw.silent_level == 2
 
-    coord._apply_push_status(
+    push_status(coord,
         decode_atw_status(_with_silent_bit(_ATW_STATUS_SILENT_ON, False))
     )
     status = coord.data.status
-    assert status.atw_silent_mode is False
-    assert status.atw_silent_level == 0
-    assert status.atw_silent_super_selected is True
+    assert status.atw.silent_mode is False
+    assert status.atw.silent_level == 0
+    assert status.atw.silent_super_selected is True
 
     coord._cancel_push_status_watchdog()
     await coord.async_shutdown()
@@ -809,7 +1138,7 @@ async def test_atw_status_push_silent_on_with_stale_off_0x05_falls_back_issue225
     hass,
 ):
     """Silent on in 0x01 but off in the retained 0x05: level is unknown (None)."""
-    from custom_components.iletcomfort.model_profiles import decode_atw_status
+    from custom_components.iletcomfort.protocols.atw import decode_atw_status
     from custom_components.iletcomfort.select import ILetComfortMuteSelect
 
     silent_off = bytearray(
@@ -821,13 +1150,13 @@ async def test_atw_status_push_silent_on_with_stale_off_0x05_falls_back_issue225
     coord.data = _polled_atw_snapshot(
         status_frame=off_status, silent_frame=bytes(silent_off)
     )
-    assert coord.data.status.atw_silent_level == 0
+    assert coord.data.status.atw.silent_level == 0
 
-    coord._apply_push_status(decode_atw_status(_ATW_STATUS_SILENT_ON))
+    push_status(coord, decode_atw_status(_ATW_STATUS_SILENT_ON))
     status = coord.data.status
-    assert status.atw_silent_mode is None
-    assert status.atw_silent_level is None
-    assert status.atw_silent_super_selected is None
+    assert atw_features(status).silent_mode is None
+    assert atw_features(status).silent_level is None
+    assert atw_features(status).silent_super_selected is None
 
     select = ILetComfortMuteSelect.__new__(ILetComfortMuteSelect)
     select.coordinator = coord
@@ -851,26 +1180,27 @@ async def test_atw_energy_push_keeps_subtype_overlays_issue225(hass):
         )
     )
     assert energy_body is not None
-    coord._apply_push_energy(energy_body)
+    push_energy(coord, energy_body)
 
     after = coord.data.status
     assert after.total_kwh == 14126
     assert after.total_thermal_kwh == 32181
     assert coord.data.sensors.t4_temp == 0.0
+    after_flat, before_flat = flatten_status(after), flatten_status(before)
     for field in ("comp_total_run_hours", "atw_silent_level", "atw_eco_mode"):
-        assert getattr(after, field) == getattr(before, field), field
+        assert after_flat[field] == before_flat[field], field
 
     # A later 0x01 push re-derives the snapshot from all retained frames:
     # the 0x04 energy (applied last) and the retained overlays both survive.
-    from custom_components.iletcomfort.model_profiles import decode_atw_status
+    from custom_components.iletcomfort.protocols.atw import decode_atw_status
 
-    coord._apply_push_status(decode_atw_status(_ATW_STATUS_SILENT_ON))
+    push_status(coord, decode_atw_status(_ATW_STATUS_SILENT_ON))
     after = coord.data.status
     assert after.total_kwh == 14126
     assert after.total_thermal_kwh == 32181
     assert coord.data.sensors.t4_temp == 0.0
     assert after.comp_total_run_hours == before.comp_total_run_hours
-    assert after.atw_eco_mode == before.atw_eco_mode
+    assert after.atw.eco_mode == before.atw.eco_mode
 
     coord._cancel_push_status_watchdog()
     await coord.async_shutdown()
@@ -892,13 +1222,13 @@ async def test_atw_energy_push_keeps_literal_0x04_in_raw_frames_issue225(hass):
         )
     )
     assert energy_body is not None
-    coord._apply_push_energy(energy_body)
+    push_energy(coord, energy_body)
 
     sentinel = bytearray(energy_body)
     sentinel[2:6] = b"\xff\xff\xff\xff"
     sentinel[6:10] = b"\x00\x00\x00\x00"
     sentinel[10] = 0x7F
-    coord._apply_push_energy(bytes(sentinel))
+    push_energy(coord, bytes(sentinel))
 
     assert coord.data.raw_frames[0x04] == bytes(sentinel)
     assert coord.data.status.total_kwh == 14126
@@ -919,7 +1249,7 @@ async def test_atw_energy_push_keeps_literal_0x04_in_raw_frames_issue225(hass):
 
 
 async def test_atw_status_push_th_temp_follows_pushed_tank_temp_issue225(hass):
-    from custom_components.iletcomfort.model_profiles import decode_atw_status
+    from custom_components.iletcomfort.protocols.atw import decode_atw_status
 
     coord = _atw_phone_app_coordinator(hass)
     coord.data = _polled_atw_snapshot()
@@ -927,7 +1257,7 @@ async def test_atw_status_push_th_temp_follows_pushed_tank_temp_issue225(hass):
 
     pushed = bytearray(_ATW_STATUS_SILENT_ON)
     pushed[22] = 47  # DHW tank °C
-    coord._apply_push_status(decode_atw_status(bytes(pushed)))
+    push_status(coord, decode_atw_status(bytes(pushed)))
     assert coord.data.sensors.th_temp == 47.0
 
     coord._cancel_push_status_watchdog()
@@ -936,7 +1266,7 @@ async def test_atw_status_push_th_temp_follows_pushed_tank_temp_issue225(hass):
 
 async def test_aquapura_status_push_th_temp_follows_box_bottom_issue225(hass):
     from custom_components.iletcomfort.api import ITSSensors, decode_its_status
-    from custom_components.iletcomfort.model_profiles import AQUAPURA_SN8
+    from custom_components.iletcomfort.protocols.profile import AQUAPURA_SN8
 
     frame = bytearray(bytes.fromhex(
         "0123232323232323232323232323232323" "4b" + "23" * 32
@@ -945,7 +1275,7 @@ async def test_aquapura_status_push_th_temp_follows_box_bottom_issue225(hass):
     coord.data = make_state(decode_its_status(bytes(frame)), ITSSensors(th_temp=40.0, twin_temp=0.0), {0x01: bytes(frame)}, sn8=coord.sn8)
 
     frame[17] = 0x50  # 80 - 35 = 45 °C
-    coord._apply_push_status(decode_its_status(bytes(frame)))
+    push_status(coord, decode_its_status(bytes(frame)))
     assert coord.data.status.box_bottom_temp == 45.0
     assert coord.data.sensors.th_temp == 45.0
     assert coord.data.sensors.twin_temp == 0.0
@@ -956,10 +1286,8 @@ async def test_aquapura_status_push_th_temp_follows_box_bottom_issue225(hass):
 
 async def test_kjrh120l_status_push_t4_follows_pushed_outdoor_issue225(hass):
     from custom_components.iletcomfort.api import ITSSensors, decode_its_status
-    from custom_components.iletcomfort.model_profiles import (
-        KJRH120L_SN8,
-        decode_kjrh120l_status,
-    )
+    from custom_components.iletcomfort.protocols.kjrh120l import decode_kjrh120l_status
+    from custom_components.iletcomfort.protocols.profile import KJRH120L_SN8
     from tests.kjrh120l_snapshots import KJRH120L_SNAPSHOT_A
 
     coord = _atw_phone_app_coordinator(hass, KJRH120L_SN8)
@@ -973,15 +1301,15 @@ async def test_kjrh120l_status_push_t4_follows_pushed_outdoor_issue225(hass):
 
     pushed = bytearray(KJRH120L_SNAPSHOT_A)
     pushed[57] = 0xCA  # 202 - 196 = 6 °C
-    coord._apply_push_status(decode_its_status(bytes(pushed)))
+    push_status(coord, decode_its_status(bytes(pushed)))
     assert coord.data.sensors.t4_temp == 6.0
 
     pushed[57] = 0xFF  # missing
-    coord._apply_push_status(decode_its_status(bytes(pushed)))
+    push_status(coord, decode_its_status(bytes(pushed)))
     assert coord.data.sensors.t4_temp is None
 
     pushed[57] = 0x00  # far out of the valid range
-    coord._apply_push_status(decode_its_status(bytes(pushed)))
+    push_status(coord, decode_its_status(bytes(pushed)))
     assert coord.data.sensors.t4_temp is None
 
     coord._cancel_push_status_watchdog()
@@ -995,7 +1323,7 @@ async def test_standard_status_push_leaves_sensors_unchanged_issue225(hass):
     sensors = ITSSensors(twin_temp=21.0, th_temp=48.0, t4_temp=3.0)
     coord.data = make_state(ITSStatus(mode=0), sensors, {}, sn8=coord.sn8)
 
-    coord._apply_push_status(ITSStatus(mode=1, box_bottom_temp=99.0))
+    push_status(coord, ITSStatus(mode=1, box_bottom_temp=99.0))
     assert coord.data.sensors is sensors
     assert coord.data.status.mode == 1
 

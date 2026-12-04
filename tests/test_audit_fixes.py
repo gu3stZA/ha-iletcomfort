@@ -110,7 +110,7 @@ def test_token_cache_failed_write_keeps_the_old_file(tmp_path: Path):
     path.write_text('{"access_token": "old"}')
     client = DollinCloudClient()
     client._access_token = "new"
-    with patch("custom_components.iletcomfort.cloud.os.replace", side_effect=OSError("disk")):
+    with patch("custom_components.iletcomfort.session.os.replace", side_effect=OSError("disk")):
         with pytest.raises(OSError):
             client.save_token(path)
     assert json.loads(path.read_text())["access_token"] == "old"
@@ -136,34 +136,36 @@ async def test_diagnostics_redact_the_lan_address(hass: HomeAssistant):
 
 
 async def test_retained_atw_subtype_is_reused_only_within_the_grace_period(hass: HomeAssistant):
-    from custom_components.iletcomfort.capabilities import ProbeState
+    from custom_components.iletcomfort.protocols import get_adapter
 
     coord, _client = _cloud_coordinator(hass)
-    probe = ProbeState()
-    good = bytes(range(40))
+    runner = coord.probe_runner
+    spec = next(p for p in get_adapter("171H120F").probe_catalogue if p.subtype == 0x10)
+    good = bytes([0x10]) + bytes(range(1, max(spec.min_len, 64)))
     calls = {"n": 0}
 
-    def fetcher(_code):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return good
-        raise ApiError("transient")
+    class _Client:
+        def __getattr__(self, _name):
+            def fetcher(_code):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return good
+                raise ApiError("transient")
+            return fetcher
 
     async def probe_once():
         frames: dict[int, bytes] = {}
-        body = await coord._async_probe_atw_subtype(
-            label="unit parameters", subtype=0x10, min_len=10, probe=probe,
-            fetcher=fetcher, raw_frames=frames,
-        )
+        body = await runner._async_probe(spec, frames, _Client(), "123")
         return body, frames
 
-    assert (await probe_once())[0] == good
+    first, _ = await probe_once()
+    assert first is not None
     body, frames = await probe_once()
-    assert body == good and frames[0x10] == good, "recent: last good body reused"
-    coord._atw_subtype_ok_at[0x10] = time.monotonic() - STALE_AFTER_SECONDS - 1
+    assert body == first and frames[0x10] == first, "recent: last good body reused"
+    runner.last_ok_at[0x10] = time.monotonic() - STALE_AFTER_SECONDS - 1
     body, frames = await probe_once()
     assert body is None and 0x10 not in frames, "too old: values go unknown"
-    assert probe.supported is True, "still probed next poll"
+    assert runner.probe_state(spec).supported is True, "still probed next poll"
 
 
 def test_an_existing_world_readable_token_cache_is_tightened_on_load(tmp_path: Path):
@@ -179,6 +181,6 @@ async def test_push_status_keeps_the_status_stream_fresh(hass: HomeAssistant):
     coord, _client = _cloud_coordinator(hass)
     coord.data = make_state(ITSStatus(mode=1), ITSSensors(), sn8=coord.sn8)
     coord._status_ok_at = time.monotonic() - STALE_AFTER_SECONDS - 1
-    coord._apply_push_status(ITSStatus(mode=1))
+    coord._on_push_status(ITSStatus(mode=1))
     assert "status" not in coord.stale_streams()
     coord._cancel_push_status_watchdog()

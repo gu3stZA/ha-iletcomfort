@@ -310,7 +310,8 @@ async def test_local_mode_overrides_phone_app_restrictions(hass: HomeAssistant):
     entry = _entry({**LOCAL_OPTIONS, CONF_OPERATION_MODE: OPERATION_MODE_PHONE_APP})
     entry.add_to_hass(hass)
     coord = ILetComfortCoordinator(hass, entry)
-    assert coord._push_enabled is False
+    assert coord._phone_app is False
+    assert coord._push_requested is False
 
     coord.async_request_refresh = AsyncMock()
     with patch.object(coord.local_transport, "send_hex_command", return_value=LAN_STATUS.hex()) as send:

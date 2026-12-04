@@ -64,10 +64,32 @@ uv run ruff check .
 uv run mypy custom_components/iletcomfort/
 ```
 
+The suite runs in parallel with `pytest-xdist` (installed with
+`pytest-homeassistant-custom-component`): `uv run pytest tests/ -n 6` takes about 10 s
+instead of about 30 s. Choose a worker count of about the number of performance cores;
+on an Apple Silicon Mac `-n auto` also uses the efficiency cores and is slower. A test
+that uses `hass` gets the custom integration enabled automatically (`tests/conftest.py`);
+other tests do not start Home Assistant. Regenerate the diagnostics golden file
+(`ILET_UPDATE_DIAGNOSTICS_GOLDEN=1`) without `-n`: every worker rewrites the same file.
+
 To upgrade locked dev dependencies intentionally, run `uv lock --upgrade` and
 commit the updated `uv.lock`.
 
-CI runs the same suite on every PR via `.github/workflows/tests.yml`, plus `ruff`, `mypy`, `hassfest`, and `HACS` validation via `.github/workflows/validate.yml`.
+CI runs the same suite on every PR via `.github/workflows/tests.yml`, plus `ruff`, `mypy`, `hassfest`, and `HACS` validation via `.github/workflows/validate.yml`. On a push to `main`, `.github/workflows/release-please.yml` runs both workflows first. release-please opens the release PR and creates a release only after they pass on that commit, and the HACS zip is built after the release.
+
+## Changing UI text
+
+Home Assistant shows a custom integration's config flow, options flow, selector
+and Repair text from `custom_components/iletcomfort/translations/en.json`. It does
+not read `strings.json`. Edit `strings.json`, then copy it:
+
+```bash
+cp custom_components/iletcomfort/strings.json custom_components/iletcomfort/translations/en.json
+```
+
+`tests/test_translations.py` fails if the two files differ, or if the code uses an
+error, step, form field, selector option, abort reason, placeholder or Repair issue
+key that has no text.
 
 ## Mandatory Pre-PR Self-Review (Clean Context)
 
@@ -171,6 +193,100 @@ python3 scripts/fetch_plugin.py --model 171000AU --region eu --metadata-only
 ### Do not commit bundles
 
 Downloads land in `plugin-bundles/`, which is gitignored. Keep it that way: the bundles are the vendor's proprietary app code and contain hardcoded third-party credentials.
+
+## Probing the energy-statistics API (#265)
+
+`scripts/energy_probe.py` checks if the vendor energy-statistics service has history for the heat pumps on your account. The iLetComfort app shows its energy screens from this service. The script sends the same read-only queries as the app. It does not change settings on the heat pump.
+
+This is a **development tool only**. Nothing under `custom_components/` imports it. It does not need Home Assistant.
+
+### Usage
+
+```bash
+python3 -m pip install requests cryptography
+export ILETCOMFORT_ACCOUNT='you@example.com'
+export ILETCOMFORT_PASSWORD='...'
+python3 scripts/energy_probe.py
+```
+
+The script needs Python 3.11 or later. Find your version with `python3 --version`. The built-in `python3` of macOS is 3.9, which is too old: install a newer Python, for example with Homebrew (`brew install python@3.12`, then use `python3.12` in the commands above), or from <https://www.python.org/downloads/>. On Windows, install Python from python.org or the Microsoft Store. Run the command from the root of a clone of this repository. The default region is `eu`. For a US account, add `--region us`.
+
+The energy host depends on the region of your account:
+
+- `us`: the script asks `us.ibuildinghvac.com`.
+- `eu`: the script asks `eu.ibuildinghvac.com` and then `hbtapp-prod.mideaibp.com`. Both hosts have the energy routes, but we do not know which host an EU account must use. The summary has one block for each host, so one run gives the result for the two hosts.
+
+The script signs each request like the app: v1 signing with the app key, and the access token in an `accessToken` header. The request bodies, the signed headers and the hosts come from the integration module `energy_cloud.py` (the signing code is in `cloud.py`), so the script and the integration send the same requests. The script does not use the host fallback of `EnergyCloudClient`: it asks every host of the region. If the service rejects the signature, the summary shows `errorCode=3014`. If the token's region does not match the host, the summary shows `errorCode=3114016`. With the two EU hosts, this code on one host can tell that it is the wrong host.
+
+Options:
+
+- `--day YYYY-MM-DD`: the day for the hourly list. The default is yesterday.
+- `--start` / `--end YYYY-MM-DD`: the range for the daily list. The default is the 30 days up to yesterday.
+- `--host`: ask only this energy host, not the hosts of the region. It must use `https://`.
+- `--save-raw PATH`: also write the full raw responses to `PATH` for your own check.
+- `--token-file PATH`: the cache file for the access token. The default is `~/.iletcomfort_energy_token_<region>.json`.
+- `--timeout SECONDS`: the timeout for each request. It must be a finite number more than 0. The default is 30.
+- `--checks`: also print a `checks:` block for each host and appliance. See "The checks block" below. The default is off. When it is off, the summary does not change.
+- `--recheck-minutes N`: use only with `--checks`. N is a whole number from 0 to 30. The default is 0 (no recheck). The script waits N minutes one time, after all the blocks. Then it asks again for the hourly list of the requested day and for the hourly list of today.
+
+The script probes only the appliances on your own account. There is no option for a serial number.
+
+### What it prints
+
+The script prints a summary between the `BEGIN ENERGY PROBE SUMMARY` and `END ENERGY PROBE SUMMARY` lines. Each host starts a block with a `host #N <hostname>` line. For each appliance it shows the `sn8` model code. For each endpoint it shows the HTTP status, `success`, `errorCode`, a short `errorMsg`, and the structure of `data`: keys, list lengths and value types. It does not show the values. Exceptions:
+
+- for `type`, `unit` and `yunit`, it shows short enum strings without digits, for example `"heat"` or `"kWh"`. It shows other values as `<other>`;
+- for date keys, it shows only the format, for example `"9999-99-99"`;
+- for numbers, it shows if all the numbers at that position are zero or null. This tells "no data" from "data".
+
+The summary does not contain the account, the password, the access token, the request signature, the serial number, the appliance code or the appliance name. The script also removes them when the server sends them in a different case or URL-encoded. In `errorMsg`, the script replaces every number with `<n>`, and it removes e-mail addresses and long letter-digit runs. Thus the summary contains no energy value. The only numbers in the summary are the HTTP status, `errorCode`, list lengths, value counts, the host and appliance numbers, the number of hosts, the `sn8` model code, the length of the serial number and the dates that you asked for. With `--checks`, the summary also contains the numbers in the list below.
+
+### The checks block (`--checks`)
+
+The checks read the values in the responses, but they print only yes/no results and these numbers and labels:
+
+- counts (points, days, types, and how many points pass or fail a check);
+- differences in whole hours (from `-48 h` to `48 h`) and whole minutes (from `-1440 min` to `1440 min`). The script rounds each difference down (for example, -30 seconds becomes -1 minute). A larger difference shows as `>48 h`, `<-48 h`, `>1440 min` or `<-1440 min`, because a large difference can tell a date;
+- the UTC offset of your computer, for example `+01:00`;
+- whole percents, from `-999%` to `+999%`. A larger difference shows as `>999%` or `<-999%`;
+- time-of-day labels (`HH:MM:SS`) without the date;
+- units from a short list: `°C`, `℃`, `°F`, `℉`, `K`, `kWh`, `Wh`, `kW`, `W`, `%`, `Hz`, `kPa`, `bar`. The script shows other units as `<other>`;
+- type names without digits (for example `heat`), and the names of other data keys that contain only letters (maximum 48). The script shows other key names as `<data key>`.
+
+The checks do not print energy values, serial numbers, tokens, account data or dates. If a check cannot read its input, it prints `unknown (<reason>)`, and the run continues. The reason is a fixed text. It is never a value from the response.
+
+`--checks` sends one more `getHourInfoList` query for each host and appliance: the hourly list for today (the local date of your computer). The summary does not show a block for this query.
+
+The checks:
+
+1. `hour labels`: for the `all` electricity series of the hourly list: the number of points, the first and the last time-of-day label, if each label is exactly 1 hour after the label before it, and if all labels are on the requested day.
+2. `time zone`: the UTC offset of your computer. For the hourly list of today: the latest label with a value and the latest label with a non-zero value, and the difference in hours from your local time and from UTC to each label. The latest label with a value tells how far the service has filled the list. The latest label with a non-zero value tells when the heat pump last used energy, so it can be earlier. For `getEnergyLatest` `electricityDTO.statisticalTime`: the difference in minutes from your local time and from UTC. The script reads the clock after the query for today. Limit: the labels have no time zone, and the script uses the wall time of your computer. On a day with a daylight-saving change, a difference can be 1 hour wrong.
+3. `hourly vs daily`: for each electricity type and each energy type (`allEnergyProduce`) in the hourly list and in the daily list: is the sum of the hourly values equal to the daily value of the requested day? The result is `yes`, `within rounding` or `no, difference X%` (see "Rounding" below). The percent is the difference divided by the daily value. If the daily value is zero, the percent is `unknown`. The COP is not compared (it is a ratio). If the daily range does not include the requested day, the result is `unknown`.
+4. `thermal fields`: for each hourly and daily energy point: is `allEnergyProduce` equal to `energyProduce + energyReProduce`? The counts of yes, within rounding, no and not checked, and the count of points where `energyReProduce` is zero.
+5. `category sums`: for each hourly and daily label: is the electricity `all` value equal to the sum of the other types, and is the energy `all` value equal to the sum of `heat`, `dhw` and `cool`? If one of these parts is missing, the script adds the parts that are present, and the line shows them. The counts of yes, within rounding, no and not checked. A point without a value (null or `""`) is not checked.
+6. `daily range`: the number of days that you asked for, the number of daily points, and if the start date and the end date have a point.
+7. `recheck` (only with `--recheck-minutes N`): the script writes a line to stderr (not to the summary), waits N minutes, and then asks again for the hourly list of the requested day and of today. For each list it compares the `all` electricity series of the two replies, label by label, and gives the counts: labels before and now, new values (no value before, a value now), changed values (a different value), and removed values (a value before, no value now). The list of today shows if the service adds the current hours during the day. The list of the requested day shows if the service changes old hours.
+8. `other data key`: for each key in the hourly `data` that is not one of the three known lists: the key name (see the rules above), the number of items, the number of points (also in lists one level deeper, for example a list of type groups) and the units.
+
+#### Rounding
+
+The service sends rounded values. The script reads each value exactly, with its decimal places (`"0.30"` has 2 decimal places). Each value can be up to half a unit of its last decimal place from the true value (`"0.30"`: 0.005). A zero counts as exact. For each comparison, the tolerance is the sum of these half units of all the values in the comparison. The result is:
+
+- `yes`: the two sides are exactly equal;
+- `within rounding`: the difference is not more than the tolerance;
+- `no`: the difference is more than the tolerance.
+
+#### Stop and errors
+
+If you push Ctrl-C, the script stops with exit code 130 and a short message. If an unexpected error occurs, the script stops with exit code 1 and shows only the name of the error class. The script does not show a traceback, because a traceback shows folder paths.
+
+### Credentials, privacy, and the login war
+
+- The script reads the credentials **only** from `ILETCOMFORT_ACCOUNT` / `ILETCOMFORT_PASSWORD`. There is no command-line option for them.
+- The script keeps the access token in `--token-file` (default `~/.iletcomfort_energy_token_<region>.json`, mode `0600`). A second run does not log in again. The script uses the cached token first to read the appliance list. If the cloud rejects the token at that step (a vendor error code, or HTTP 401 or 403), and both credentials are set, the script logs in again one time. If a credential is missing, the script stops with exit code 1.
+- **The cloud allows one active session for each account** (`AGENTS.md` §3). A login stops the session of the iLetComfort app *and* of a running Home Assistant instance. Use a separate account, or expect Home Assistant to log in again.
+- **Paste only the printed summary into the issue.** The lines outside the summary are for you. They show only the file name of the token file and of the `--save-raw` file, not the folder, but they are not necessary in the issue.
+- **Never post the `--save-raw` file.** It contains your serial number and your energy values. The file does not contain the request headers. The script removes the access token, the request signature, the account and the password from that file (in any case), also when the server sends them back, but nothing else.
 
 ## Extracting a semantic API catalogue
 

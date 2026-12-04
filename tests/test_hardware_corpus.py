@@ -20,37 +20,54 @@ import pytest
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.const import (
+    REVOLUTIONS_PER_MINUTE,
+    EntityCategory,
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
     UnitOfEnergy,
     UnitOfFrequency,
+    UnitOfPower,
     UnitOfTemperature,
     UnitOfTime,
     UnitOfVolumeFlowRate,
 )
 
 from custom_components.iletcomfort.api import decode_its_sensors, decode_its_status
-from custom_components.iletcomfort.binary_sensor import BINARY_SENSOR_DESCRIPTIONS
-from custom_components.iletcomfort.climate import ILetComfortClimate
-from custom_components.iletcomfort.model_profiles import (
-    apply_profile_to_status,
-    atw_sensors_are_placeholder,
-    describe_profile_variant,
-    resolve_profile,
+from custom_components.iletcomfort.binary_sensor import (
+    BINARY_SENSOR_DESCRIPTIONS,
+    PUSH_OPERATION_BINARY_SENSOR_DESCRIPTIONS,
 )
+from custom_components.iletcomfort.climate import ILetComfortClimate
+from custom_components.iletcomfort.protocols import (
+    build_snapshot,
+    flatten_status,
+    get_adapter,
+    project_entity_capabilities,
+    ViewContext,
+)
+from custom_components.iletcomfort.protocols.atw import atw_sensors_are_placeholder
+from custom_components.iletcomfort.protocols.profile import resolve_profile
 from custom_components.iletcomfort.number import (
     ILetComfortKjrh120lDhwSetpoint,
     ILetComfortKjrh120lZone1Setpoint,
 )
-from custom_components.iletcomfort.protocols import build_snapshot, get_adapter
 from custom_components.iletcomfort.select import (
     ILetComfortKjrh120lModeSelect,
+    ILetComfortKjrh120lSilentLevelSelect,
     ILetComfortMuteSelect,
 )
-from custom_components.iletcomfort.sensor import SENSOR_DESCRIPTIONS
+from custom_components.iletcomfort.sensor import (
+    SENSOR_DESCRIPTIONS,
+    ILetComfortEnergyHistoryLastSuccessSensor,
+    ILetComfortEnergyHistoryStatusSensor,
+)
 from custom_components.iletcomfort.switch import (
     ILetComfortBoostSwitch,
     ILetComfortKjrh120lDhwPowerSwitch,
+    ILetComfortKjrh120lFastDhwSwitch,
+    ILetComfortKjrh120lSilentSwitch,
+    ILetComfortKjrh120lTbhSwitch,
+    ILetComfortKjrh120lZone1CurveSwitch,
     ILetComfortKjrh120lZone1PowerSwitch,
 )
 from custom_components.iletcomfort.water_heater import ILetComfortDhw
@@ -81,10 +98,8 @@ def test_hardware_corpus_decode_contract(case: dict[str, Any]) -> None:
     assert profile.value == case["expected_profile"]
 
     frames = case["frames"]
-    status = apply_profile_to_status(
-        profile, decode_its_status(_hex_csv(frames["0x01"]))
-    )
-    assert describe_profile_variant(sn8, status) == case["expected_variant"]
+    status = get_adapter(profile).decode_status(decode_its_status(_hex_csv(frames["0x01"])))
+    assert get_adapter(sn8).describe_variant(status) == case["expected_variant"]
 
     sensors = None
     if "0x02" in frames:
@@ -110,8 +125,10 @@ def test_hardware_corpus_decode_contract(case: dict[str, Any]) -> None:
     status = state.status
     sensors = state.sensors
 
+    # Corpus keys use the flat diagnostics names (kjrh120l_* / atw_*, #236).
+    flat_status = flatten_status(status)
     for field, expected in case.get("expected_status", {}).items():
-        assert getattr(status, field) == expected, (
+        assert flat_status[field] == expected, (
             f"{case['id']} ({case['source_issue']}): status.{field}"
         )
 
@@ -212,6 +229,33 @@ _PINNED_SENSORS: dict[str, tuple[Any, Any, Any]] = {
         UnitOfElectricCurrent.AMPERE,
     ),
     "exv_steps": (None, SensorStateClass.MEASUREMENT, None),
+    # ATW 0x10 / 0x0A values matched to the wired controller (#341, #366).
+    "heat_pump_capacity": (
+        SensorDeviceClass.POWER,
+        SensorStateClass.MEASUREMENT,
+        UnitOfPower.KILO_WATT,
+    ),
+    "suction_temp": (
+        SensorDeviceClass.TEMPERATURE,
+        SensorStateClass.MEASUREMENT,
+        UnitOfTemperature.CELSIUS,
+    ),
+    "compressor_target_freq": (
+        SensorDeviceClass.FREQUENCY,
+        SensorStateClass.MEASUREMENT,
+        UnitOfFrequency.HERTZ,
+    ),
+    "comp_run_time": (
+        SensorDeviceClass.DURATION,
+        SensorStateClass.MEASUREMENT,
+        UnitOfTime.MINUTES,
+    ),
+    "fan_speed": (None, SensorStateClass.MEASUREMENT, REVOLUTIONS_PER_MINUTE),
+    "compressor_current": (
+        SensorDeviceClass.CURRENT,
+        SensorStateClass.MEASUREMENT,
+        UnitOfElectricCurrent.AMPERE,
+    ),
     "total_thermal_energy": (
         SensorDeviceClass.ENERGY,
         SensorStateClass.TOTAL_INCREASING,
@@ -223,6 +267,13 @@ _PINNED_BINARY_SENSORS: dict[str, Any] = {
     "compressor_running": BinarySensorDeviceClass.RUNNING,
     "ibh_running": BinarySensorDeviceClass.RUNNING,
     "error": BinarySensorDeviceClass.PROBLEM,
+}
+
+
+# Push-only ATW binary sensors (#129), created from ``push_operation``.
+_PINNED_PUSH_OPERATION_BINARY_SENSORS: dict[str, Any] = {
+    "dhw_active": (BinarySensorDeviceClass.RUNNING, None),
+    "heating_active": (BinarySensorDeviceClass.RUNNING, EntityCategory.DIAGNOSTIC),
 }
 
 
@@ -247,6 +298,15 @@ def test_binary_sensor_entity_stability_contract() -> None:
     for key, device_class in _PINNED_BINARY_SENSORS.items():
         assert key in actual, f"Pinned binary sensor key removed: {key}"
         assert actual[key] == device_class
+
+
+def test_push_operation_binary_sensor_stability_contract() -> None:
+    """Push-only binary sensor keys, device classes and categories stay stable."""
+    actual = {
+        desc.key: (desc.device_class, desc.entity_category)
+        for desc in PUSH_OPERATION_BINARY_SENSOR_DESCRIPTIONS
+    }
+    assert actual == _PINNED_PUSH_OPERATION_BINARY_SENSORS
 
 
 def test_platform_unique_id_stability_contract() -> None:
@@ -278,3 +338,55 @@ def test_platform_unique_id_stability_contract() -> None:
         ILetComfortKjrh120lDhwPowerSwitch(coord).unique_id
         == "APPL123_kjrh120l_dhw_power"
     )
+    # KJRH-120L controls from the 2026-12-01 capture (#69).
+    assert (
+        ILetComfortKjrh120lZone1CurveSwitch(coord).unique_id
+        == "APPL123_kjrh120l_zone1_curve"
+    )
+    assert (
+        ILetComfortKjrh120lFastDhwSwitch(coord).unique_id
+        == "APPL123_kjrh120l_fast_dhw"
+    )
+    assert ILetComfortKjrh120lTbhSwitch(coord).unique_id == "APPL123_kjrh120l_tbh"
+    assert ILetComfortKjrh120lSilentSwitch(coord).unique_id == "APPL123_kjrh120l_silent"
+    assert (
+        ILetComfortKjrh120lSilentLevelSelect(coord).unique_id
+        == "APPL123_kjrh120l_silent_level"
+    )
+    # Energy-history diagnostic sensors (#275): created only when the entry
+    # has an energy-history sync.
+    sync = MagicMock()
+    assert (
+        ILetComfortEnergyHistoryStatusSensor(coord, sync).unique_id
+        == "APPL123_energy_history_status"
+    )
+    assert (
+        ILetComfortEnergyHistoryLastSuccessSensor(coord, sync).unique_id
+        == "APPL123_energy_history_last_success"
+    )
+
+
+@pytest.mark.parametrize("case", CORPUS_CASES, ids=lambda case: case["id"])
+def test_boost_and_mute_exposure_contract(case: dict[str, Any]) -> None:
+    """Boost and Silent Mode keep existing for every model except the KJRH-120L.
+
+    Deliberate change in #192: no Boost/Silent write was ever captured for the
+    KJRH-120L (they sent DHW-OFF before #229 and refuse since), so its dialect
+    no longer exposes them and their stale registry entries are removed. Every
+    other model keeps both entities with the pinned unique_ids above.
+    """
+    sn8 = case["sn8"]
+    status = get_adapter(sn8).decode_status(
+        decode_its_status(bytearray(_hex_csv(case["frames"]["0x01"]))),
+    )
+    state = build_snapshot(get_adapter(sn8), status, None, {})
+    for latched in (False, True):
+        for control in (False, True):
+            caps = project_entity_capabilities(
+                sn8, state, ViewContext(c3_basic_control=control, kjrh120l_zone1_latched=latched)
+            )
+            expected = case["expected_profile"] != "kjrh120l"
+            assert caps.boost.exists is expected
+            assert caps.mute.exists is expected
+            assert caps.boost.possible is expected
+            assert caps.mute.possible is expected

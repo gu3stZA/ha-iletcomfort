@@ -21,12 +21,14 @@ from custom_components.iletcomfort.const import (
     REGION_EU,
 )
 from custom_components.iletcomfort.coordinator import ILetComfortCoordinator
-from custom_components.iletcomfort.model_profiles import (
+from custom_components.iletcomfort.protocols.atw import atw_features, decode_atw_status
+from custom_components.iletcomfort.protocols.profile import (
     AQUAPURA_SN8,
     ATW_SN8,
     KJRH120L_SN8,
+    KJR86T3_SN8,
+    KJRH120L2_SN8,
     ModelProfile,
-    decode_atw_status,
 )
 from custom_components.iletcomfort.protocols import (
     AquapuraAdapter,
@@ -39,10 +41,11 @@ from custom_components.iletcomfort.protocols import (
     is_kjrh120l_dual_state,
     merge_atw_energy_notify,
 )
-from tests.kjrh120l_snapshots import KJRH120L_SNAPSHOT_B
+from tests.kjrh120l_snapshots import KJRH120L_SNAPSHOT_A, KJRH120L_SNAPSHOT_B
 from tests.snapshot_helpers import make_state
 from tests.test_atw_unit_params import NORDIS_UNIT_PARAMS_0X10
-from tests.test_model_profiles import ATW_PLACEHOLDER_SENSORS_BODY, NORDIS_ATW_STATUS_FRAMES
+from tests.test_dialect_profiles import ATW_PLACEHOLDER_SENSORS_BODY, NORDIS_ATW_STATUS_FRAMES
+from tests.push_helpers import push_status
 
 
 def test_get_adapter_resolves_all_profiles_and_sn8() -> None:
@@ -163,7 +166,7 @@ async def test_async_execute_command_propagates_reauth_failure(
     coord.async_request_refresh.assert_not_awaited()
 
 
-def test_apply_push_status_preserves_raw_frames_and_updates_state(
+def test_push_status_preserves_raw_frames_and_updates_state(
     hass: HomeAssistant,
 ) -> None:
     coord = _coordinator(hass)
@@ -175,7 +178,7 @@ def test_apply_push_status_preserves_raw_frames_and_updates_state(
     )
     pushed = MagicMock(raw_body=NORDIS_ATW_STATUS_FRAMES["issue132"])
 
-    coord._apply_push_status(pushed)
+    push_status(coord, pushed)
 
     state = coord.data
     assert isinstance(state, HeatPumpState)
@@ -296,6 +299,93 @@ def test_all_dialect_adapters_implement_common_seam() -> None:
     assert kjrh.c3_basic(atw_status) is None
 
 
+def test_every_registered_adapter_implements_the_full_protocol() -> None:
+    """No dialect may silently miss a ProtocolAdapter member (#110)."""
+    from custom_components.iletcomfort.protocols import _ADAPTERS
+    from custom_components.iletcomfort.protocols.base import ProtocolAdapter
+
+    members = {
+        name
+        for name in (*vars(ProtocolAdapter), *ProtocolAdapter.__annotations__)
+        if not name.startswith("_")
+    }
+    for profile, adapter in _ADAPTERS.items():
+        assert adapter.profile is profile
+        missing = sorted(name for name in members if not hasattr(adapter, name))
+        assert missing == [], f"{type(adapter).__name__} misses {missing}"
+
+
+def test_dialect_selection_hooks_per_adapter() -> None:
+    """Capability flags and probe decisions replace caller-side profile checks (#110)."""
+    from custom_components.iletcomfort.protocols import OptionalProbe
+
+    atw_status = decode_atw_status(NORDIS_ATW_STATUS_FRAMES["issue132"])
+    placeholder = {0x02: ATW_PLACEHOLDER_SENSORS_BODY}
+    flags = {
+        sn8: (
+            get_adapter(sn8).push_energy is not None,
+            get_adapter(sn8).offers_c3_basic_control,
+            get_adapter(sn8).latches_zone1_capability,
+            get_adapter(sn8).accepts_status_push,
+            get_adapter(sn8).polls_extended_telemetry,
+        )
+        for sn8 in (
+            None, AQUAPURA_SN8, ATW_SN8, KJRH120L_SN8, KJR86T3_SN8, KJRH120L2_SN8
+        )
+    }
+    assert flags == {
+        None: (False, False, False, True, False),
+        AQUAPURA_SN8: (False, False, False, True, False),
+        ATW_SN8: (True, True, False, True, False),
+        KJRH120L_SN8: (False, False, True, True, False),
+        KJR86T3_SN8: (False, False, False, False, False),
+        KJRH120L2_SN8: (False, False, False, False, True),
+    }
+
+    atw = get_adapter(ATW_SN8)
+    assert atw.optional_probes(atw_status, placeholder, zone1_latched=False) == (
+        OptionalProbe(
+            0x10, "unit parameters", 65,
+            fetcher="query_atw_unit_params", capability="atw_unit_params",
+            diagnostics_key="0x10_unit_params",
+        ),
+        OptionalProbe(
+            0x0A, "HMI parameters", 6, requires=0x10,
+            fetcher="query_atw_hmi_params", capability="atw_hmi_params",
+            diagnostics_key="0x0a_hmi_params",
+        ),
+        OptionalProbe(
+            0x05, "silent", 2, fetcher="query_atw_silent", capability="atw_silent",
+            diagnostics_key="0x05_silent",
+        ),
+        OptionalProbe(
+            0x07, "eco", 2, fetcher="query_atw_eco", capability="atw_eco",
+            diagnostics_key="0x07_eco",
+        ),
+    )
+    assert [p.subtype for p in atw.optional_probes(atw_status, {}, zone1_latched=False)] == [0x05, 0x07]
+    assert atw.optional_probes(ITSStatus(), {}, zone1_latched=False) == ()
+    assert atw.sensors_placeholder(ATW_PLACEHOLDER_SENSORS_BODY) is True
+    assert atw.observed_zone1(KJRH120L_STATUS) is False
+
+    for sn8 in (None, AQUAPURA_SN8, KJRH120L_SN8):
+        adapter = get_adapter(sn8)
+        assert adapter.optional_probes(atw_status, placeholder, zone1_latched=False) == ()
+        assert adapter.sensors_placeholder(ATW_PLACEHOLDER_SENSORS_BODY) is None
+        assert adapter.apply_overlays(
+            atw_status,
+            None,
+            {0x05: b"\x05\x01", 0x04: b"\x04" * 11},
+            retained_subtypes=False,
+            energy_notify=None,
+        ) == (atw_status, None)
+    assert get_adapter(KJRH120L_SN8).observed_zone1(KJRH120L_STATUS) is True
+    assert get_adapter(None).observed_zone1(KJRH120L_STATUS) is False
+
+
+KJRH120L_STATUS = ITSStatus(raw_body=bytearray(KJRH120L_SNAPSHOT_A))
+
+
 # --- build_snapshot: the single poll/push snapshot assembly step (#225) -----
 
 
@@ -333,8 +423,8 @@ def test_build_snapshot_applies_atw_overlays_and_energy_last() -> None:
     assert state.status is not None and state.sensors is not None
     assert state.status.comp_frq == NORDIS_UNIT_PARAMS_0X10[1]
     assert state.status.comp_total_run_hours == 0x0929
-    assert state.status.atw_silent_level == 2
-    assert state.status.atw_eco_mode is True
+    assert state.status.atw.silent_level == 2
+    assert state.status.atw.eco_mode is True
     # 0x04 is applied after 0x10, so the push energy/outdoor values win.
     assert state.status.total_kwh == 99999
     assert state.status.total_thermal_kwh == 88888
@@ -359,8 +449,8 @@ def test_build_snapshot_skips_silent_eco_without_c3_basic() -> None:
         {0x05: b"\x05\x01\x00\x00\x00\x00\x00", 0x07: b"\x07\x01\x00\x00"},
     )
     assert state.status is not None
-    assert state.status.atw_silent_mode is None
-    assert state.status.atw_eco_mode is None
+    assert atw_features(state.status).silent_mode is None
+    assert atw_features(state.status).eco_mode is None
     assert state.sensors is None
 
 
@@ -417,16 +507,16 @@ def test_build_snapshot_retained_mode_reconciles_airwell_silent_with_0x01() -> N
 
     polled = build_snapshot(adapter, status, None, frames)
     assert polled.status is not None
-    assert polled.status.atw_silent_mode is True
-    assert polled.status.atw_silent_level == 1
+    assert polled.status.atw.silent_mode is True
+    assert polled.status.atw.silent_level == 1
 
     pushed = build_snapshot(adapter, status, None, frames, retained_subtypes=True)
     assert pushed.status is not None
-    assert pushed.status.atw_silent_mode is False
-    assert pushed.status.atw_silent_level == 0
-    assert pushed.status.atw_silent_super_selected is False
+    assert pushed.status.atw.silent_mode is False
+    assert pushed.status.atw.silent_level == 0
+    assert pushed.status.atw.silent_super_selected is False
     # ECO and run hours are re-applied unchanged in retained mode.
-    assert pushed.status.atw_eco_mode is True
+    assert pushed.status.atw.eco_mode is True
     assert pushed.status.comp_total_run_hours == 2432
 
 

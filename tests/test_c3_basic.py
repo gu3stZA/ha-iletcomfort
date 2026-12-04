@@ -6,6 +6,7 @@ Rotenso frames are real captures from 2026-11-17 (EU cloud).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import threading
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -74,12 +75,8 @@ from custom_components.iletcomfort.const import (
     REGION_EU,
 )
 from custom_components.iletcomfort.coordinator import ILetComfortCoordinator
-from custom_components.iletcomfort.model_profiles import (
-    AQUAPURA_SN8,
-    ATW_SN8,
-    atw_c3_basic,
-    decode_atw_status,
-)
+from custom_components.iletcomfort.protocols.atw import atw_features, decode_atw_status
+from custom_components.iletcomfort.protocols.profile import AQUAPURA_SN8, ATW_SN8
 from custom_components.iletcomfort.protocols import (
     WriteContext,
     WriteRefused,
@@ -156,6 +153,53 @@ def test_decode_rotenso_baseline():
     assert basic.error_code == 0
 
 
+@pytest.mark.parametrize(
+    ("tail", "tbh_control", "hmi_energy_analysis", "sys_energy_analysis"),
+    [
+        # Italtherm #22, Rotenso #124 (25-byte frames).
+        (0x80, True, False, False),
+        # Galmet #38 / #118, Airwell Wellea Split #139 (27-byte frames).
+        (0xE0, True, True, True),
+        # NØRDIS #120 / #132 (27-byte frame).
+        (0x60, False, True, True),
+        # Second NØRDIS unit (#132).
+        (0x40, False, True, False),
+        # Italtherm Hydrablock #138.
+        (0x00, False, False, False),
+    ],
+)
+def test_body24_flags_follow_midea_local_bits(
+    tail, tbh_control, hmi_energy_analysis, sys_energy_analysis
+):
+    body = bytearray(ITALTHERM_STATE2)
+    body[24] = tail
+    basic = decode_c3_basic(body)
+    assert basic is not None
+    assert basic.tbh_control is tbh_control
+    assert basic.hmi_energy_analysis is hmi_energy_analysis
+    assert basic.sys_energy_analysis is sys_energy_analysis
+    # body[24] is a flags byte, never the error code (body[23]).
+    assert basic.error_code == 0
+
+
+def test_body24_flags_are_unknown_when_the_frame_ends_at_the_error_code():
+    basic = decode_c3_basic(ITALTHERM_STATE2[:24])
+    assert basic is not None
+    assert basic.tbh_control is None
+    assert basic.hmi_energy_analysis is None
+    assert basic.sys_energy_analysis is None
+
+
+def test_body24_flags_reach_the_flattened_diagnostics_status():
+    from custom_components.iletcomfort.protocols import flatten_status
+
+    status = decode_atw_status(bytearray(ITALTHERM_STATE2))
+    c3_basic = flatten_status(status)["c3_basic"]
+    assert c3_basic["tbh_control"] is True
+    assert c3_basic["hmi_energy_analysis"] is False
+    assert c3_basic["sys_energy_analysis"] is False
+
+
 def test_cooling_mode_uses_cooling_limits():
     basic = decode_c3_basic(_cooling(_body(ROTENSO_BASELINE)))
     assert basic.is_cooling_mode
@@ -176,13 +220,53 @@ def test_silent_and_eco_bits_in_status_byte3():
         b"",
         b"\x01" * 10,
         bytes([0x02]) + bytes(30),
-        # Auto (1) and unknown modes are not decoded.
-        bytes([0x01, 0, 0, 0, 1]) + bytes(20),
+        # Unknown modes (0, 7) are not decoded; Auto (1), Cool (2), Heat (3) are.
+        bytes([0x01, 0, 0, 0, 0]) + bytes(20),
         bytes([0x01, 0, 0, 0, 7]) + bytes(20),
     ],
 )
 def test_decode_rejects_non_basic_frames(body):
     assert decode_c3_basic(body) is None
+
+
+def test_decode_auto_mode_and_refuses_zone_writes():
+    """Auto mode (body[4]==1) decodes C3 basic status while refusing zone writes."""
+    body = bytearray(_body(ROTENSO_BASELINE))
+    body[1] |= 0x01  # zone1_power ON
+    body[4] = 1  # Auto
+    body[5] = C3_MODE_COOL  # runmode_under_auto = Cool
+    body[23] = 0x45  # error code preserved in Auto mode
+
+    basic = decode_c3_basic(body)
+    assert basic is not None
+    assert basic.mode == 1
+    assert basic.error_code == 0x45
+
+    status = decode_atw_status(body)
+    assert status.c3_basic is not None
+    assert status.error_code == 0x45
+    assert status.mode == STATUS_MODE_COOL
+    assert status.mode_name == "Cool"
+
+    with pytest.raises(UnsupportedC3Write):
+        apply_basic_changes(basic, zone1_water_target=40)
+
+
+def test_decode_signed_dhw_tank_temp_and_fault_sentinel():
+    """body[22] is signed int8 with 0xFF as sensor fault sentinel (Lua L273)."""
+    fault_body = bytearray(_body(ROTENSO_BASELINE))
+    fault_body[22] = 0xFF
+    fault_basic = decode_c3_basic(fault_body)
+    assert fault_basic is not None
+    assert fault_basic.dhw_tank_temp is None
+    fault_status = decode_atw_status(fault_body)
+    assert fault_status.box_bottom_temp is None
+
+    neg_body = bytearray(_body(ROTENSO_BASELINE))
+    neg_body[22] = 0xF1  # -15 °C
+    neg_basic = decode_c3_basic(neg_body)
+    assert neg_basic is not None
+    assert neg_basic.dhw_tank_temp == -15
 
 
 # ---------------------------------------------------------------------------
@@ -230,10 +314,10 @@ def test_italtherm_room_mode_decodes_heat_power_cool_and_room_target():
 
 def test_atw_c3_basic_is_gated_on_sn8():
     status = decode_atw_status(_body(ROTENSO_BASELINE))
-    assert atw_c3_basic(ATW_SN8, status) is not None
-    assert atw_c3_basic(None, status) is None
-    assert atw_c3_basic(AQUAPURA_SN8, status) is None
-    assert atw_c3_basic(ATW_SN8, None) is None
+    assert get_adapter(ATW_SN8).c3_basic(status) is not None
+    assert get_adapter(None).c3_basic(status) is None
+    assert get_adapter(AQUAPURA_SN8).c3_basic(status) is None
+    assert get_adapter(ATW_SN8).c3_basic(None) is None
 
 
 # ---------------------------------------------------------------------------
@@ -522,25 +606,39 @@ def test_dhw_capability_guard_and_fast_dhw_write():
 
 
 def test_build_feature_set_explicit_silent_levels_preserve_schedule():
-    # Airwell #139 C8 capture: Super Silent bit (0x08) retained even when OFF.
+    # Airwell #139 C8/C10 captures:
+    # QUERY flags: bit 0 = ON, bit 1 = timer1, bit 2 = timer2, bit 3 = Super Silent.
+    # SET flags:   bit 0 = ON, bit 1 = Super Silent (0x03), bit 2 = timer1, bit 3 = timer2.
     airwell_off_super = bytes.fromhex("05 08 06 1e 09 1e 16 00 07 00")
 
-    # Level 1 must set bit 0 and explicitly clear bit 3 (0x08 -> 0x01).
+    # Level 1 encodes 0x01 (ON, Super Silent cleared) and keeps schedule bytes.
     lvl1 = bytes.fromhex(build_feature_set(airwell_off_super, True, silent_level=1))
     assert lvl1[10] == 0x05
     assert lvl1[11] == 0x01
     assert lvl1[12:20] == airwell_off_super[2:]
 
-    # Level 2 sets both bit 0 and bit 3 (0x08 -> 0x09).
+    # Level 2 (Super Silent) encodes 0x03 (bit 0 + bit 1, matching midea-local).
     lvl2 = bytes.fromhex(build_feature_set(airwell_off_super, True, silent_level=2))
-    assert lvl2[11] == 0x09
+    assert lvl2[11] == 0x03
     assert lvl2[12:20] == airwell_off_super[2:]
 
-    # Level 0 clears bit 0 while keeping bit 3 & schedule intact (0x09 -> 0x08).
+    # Level 0 encodes 0x00 (OFF) and preserves schedule bytes.
     airwell_on_super = bytes.fromhex("05 09 06 1e 09 1e 16 00 07 00")
     lvl0 = bytes.fromhex(build_feature_set(airwell_on_super, False, silent_level=0))
-    assert lvl0[11] == 0x08
+    assert lvl0[11] == 0x00
     assert lvl0[12:20] == airwell_on_super[2:]
+
+    # Scheduled Super Silent (QUERY 0x0b = ON | timer1 | super) translates timer1
+    # from QUERY bit 1 (0x02) -> SET bit 2 (0x04) without clobbering schedules:
+    airwell_super_sched = bytes.fromhex("05 0b 06 1e 09 1e 16 00 07 00")
+    assert bytes.fromhex(build_feature_set(airwell_super_sched, True, silent_level=1))[11] == 0x05
+    assert bytes.fromhex(build_feature_set(airwell_super_sched, True, silent_level=2))[11] == 0x07
+    assert bytes.fromhex(build_feature_set(airwell_super_sched, False, silent_level=0))[11] == 0x04
+
+    # Timer 2 (QUERY bit 2 = 0x04) translates to SET bit 3 (0x08).
+    airwell_timer2 = bytes.fromhex("05 05 06 1e 09 1e 16 00 07 00")
+    assert bytes.fromhex(build_feature_set(airwell_timer2, True, silent_level=1))[11] == 0x09
+    assert bytes.fromhex(build_feature_set(airwell_timer2, True, silent_level=2))[11] == 0x0B
 
     # Invalid silent_level, mismatched on/silent_level, or ECO with silent_level is rejected.
     with pytest.raises(ValueError, match="silent_level"):
@@ -594,10 +692,11 @@ def test_feature_set_rejects_other_bodies():
 
 
 def test_feature_set_preserves_upper_bits_and_accepts_full_eco_payload():
+    # Binary silent toggle preserves QUERY bit 3 (Super Silent -> SET 0x02) and upper nibble.
     silence_upper = bytearray(ROTENSO_SILENCE_QUERY)
-    silence_upper[1] = 0x08
+    silence_upper[1] = 0x28  # upper 0x20 + QUERY Super Silent 0x08
     frame = bytes.fromhex(build_feature_set(silence_upper, True))
-    assert frame[11] == 0x09
+    assert frame[11] == 0x23  # upper 0x20 + SET Super Silent 0x03
 
     eco_six_bytes = ROTENSO_ECO_QUERY + b"\x2a"
     eco_frame = bytes.fromhex(build_feature_set(eco_six_bytes, True))
@@ -632,14 +731,20 @@ def test_c3_basic_write_reads_then_writes_one_change():
     assert result["sent"] == SET_DHW_54
 
 
-@pytest.mark.parametrize("sn8", [None, AQUAPURA_SN8, "17100003"])
 @pytest.mark.parametrize(
-    "command",
+    ("sn8", "command"),
     [
-        SetFastDhwCommand(enabled=True),
-        SetZoneCurveCommand(zone=1, enabled=False),
-        SetSilentModeCommand(enabled=True),
-        SetEcoModeCommand(enabled=True),
+        (sn8, command)
+        for sn8 in (None, AQUAPURA_SN8, "17100003")
+        for command in (
+            SetFastDhwCommand(enabled=True),
+            SetZoneCurveCommand(zone=1, enabled=False),
+            SetSilentModeCommand(enabled=True),
+            SetEcoModeCommand(enabled=True),
+        )
+        # The KJRH-120L has its own captured Fast DHW, Zone 1 curve and
+        # Silent writes (#69); see tests/test_kjrh120l_controls.py.
+        if not (sn8 == "17100003" and not isinstance(command, SetEcoModeCommand))
     ],
 )
 def test_c3_writes_refused_for_other_models(sn8, command):
@@ -769,7 +874,9 @@ async def test_c3_write_errors_surface_in_ha(hass: HomeAssistant, error):
     ("reply", "command"),
     [
         (ROTENSO_COOLING_REPLY, SetZonePowerCommand(zone=1, on=True)),
-        (ROTENSO_BASELINE, SetDhwTargetCommand(70)),
+        # 55 °C is inside the cached 20-60 °C range (so not clamped), but the
+        # fresh read reports a 50 °C maximum: refused before any SET.
+        (ROTENSO_BASELINE.replace("3c,22,3c,14", "3c,22,32,14"), SetDhwTargetCommand(55)),
         ("aa,0b,c3,00,00,00,00,00,00,03,05,2b", SetSilentModeCommand(enabled=True)),
     ],
 )
@@ -989,6 +1096,29 @@ async def test_water_heater_writes_only_with_opt_in(hass: HomeAssistant):
         await entity.async_set_operation_mode("electric")
 
 
+async def test_water_heater_refuses_non_finite_target(hass: HomeAssistant):
+    """A NaN service value is refused, never clamped to the minimum (#192)."""
+    coordinator = _control_coordinator(hass)
+    coordinator.async_execute_plan = AsyncMock()  # type: ignore[method-assign]
+    entity = ILetComfortDhw(coordinator)
+
+    with pytest.raises(HomeAssistantError, match="finite"):
+        await entity.async_set_temperature(**{ATTR_TEMPERATURE: float("nan")})
+
+    coordinator.async_execute_plan.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("requested", "dhw"), [(99, 60), (5, 20), (54, 54)])
+def test_atw_dialect_clamps_dhw_target_to_reported_range(requested, dhw):
+    """The ATW dialect, not the water heater, clamps the DHW target (#192)."""
+    ctx = WriteContext(
+        status=decode_atw_status(_body(ROTENSO_BASELINE)), c3_basic_control=True
+    )
+    plan = get_adapter(ATW_SN8).plan_write(SetDhwTargetCommand(requested), ctx)
+
+    assert plan.resolve(_body(ROTENSO_BASELINE)) == _rotenso_set(dhw=dhw)
+
+
 async def test_switches(hass: HomeAssistant):
     coordinator = _control_coordinator(hass)
     coordinator.async_execute_plan = AsyncMock()  # type: ignore[method-assign]
@@ -1011,7 +1141,7 @@ async def test_switches(hass: HomeAssistant):
     await silent.async_turn_on()
     assert sent_commands(coordinator, fresh)[-1] == SET_SILENT_ON
 
-    # ECO switch reads live 0x07 atw_eco_mode even when 0x01 basic.eco_mode is False.
+    # ECO switch reads live 0x07 status.atw.eco_mode even when 0x01 basic.eco_mode is False.
     eco = ILetComfortC3FeatureSwitch(
         coordinator,
         FEATURE_ECO,
@@ -1020,7 +1150,9 @@ async def test_switches(hass: HomeAssistant):
         lambda state: state.eco_enabled,
     )
     assert eco.is_on is False
-    coordinator.data.status.atw_eco_mode = True
+    coordinator.data.status.atw = dataclasses.replace(
+        atw_features(coordinator.data.status), eco_mode=True
+    )
     assert eco.is_on is True
 
     fast_dhw = ILetComfortC3FastDhwSwitch(coordinator)
@@ -1044,14 +1176,15 @@ async def test_mute_select_routes_to_c3_feature_when_opt_in(hass: HomeAssistant)
     await select.async_select_option("Off")
     plans = [c.args[0] for c in coordinator.async_execute_plan.await_args_list]
     assert {plan.fresh_read.subtype for plan in plans} == {0x05}  # never legacy ITS
-    # Encoded from a Super-Silent reply: Level 1 clears bit 3, Level 2 keeps
-    # it, Off clears only bit 0; the schedule bytes are copied unchanged.
+    # Encoded from a Super-Silent reply (0x05 0x09): Level 1 writes 0x01,
+    # Level 2 writes 0x03 (bit 0 + bit 1 per midea-local / #139), Off writes
+    # 0x00; the schedule bytes are copied unchanged.
     super_silent = bytes([0x05, 0x09]) + ROTENSO_SILENCE_QUERY[2:]
     schedule = ROTENSO_SILENCE_QUERY[2:]
     assert sent_commands(coordinator, super_silent) == [
         build_c3_frame(0x02, bytes([0x05, 0x01]) + schedule),
-        build_c3_frame(0x02, bytes([0x05, 0x09]) + schedule),
-        build_c3_frame(0x02, bytes([0x05, 0x08]) + schedule),
+        build_c3_frame(0x02, bytes([0x05, 0x03]) + schedule),
+        build_c3_frame(0x02, bytes([0x05, 0x00]) + schedule),
     ]
 
     # Without opt-in, legacy set_device refuses ATW without sending any command.
@@ -1076,8 +1209,9 @@ async def test_c3_switches_added_only_with_opt_in(hass: HomeAssistant):
     added_opt_in: list = []
     await switch.async_setup_entry(hass, opt_in.entry, added_opt_in.extend)
     assert [e.unique_id for e in added_opt_in] == ["APPL1_boost"]
-    # Two listeners while sn8 is unknown: KJRH-120L Zone-1 and C3 switches.
-    assert len(opt_in._listeners) == 2
+    # Three listeners while sn8 is unknown: KJRH-120L Zone-1, C3 switches and
+    # the Boost registry cleanup (#192), which waits for the profile to settle.
+    assert len(opt_in._listeners) == 3
 
     opt_in.appliance_meta = {"sn8": ATW_SN8}
     opt_in.data = make_state(decode_atw_status(_body(ROTENSO_BASELINE)), ITSSensors(), sn8=ATW_SN8)
