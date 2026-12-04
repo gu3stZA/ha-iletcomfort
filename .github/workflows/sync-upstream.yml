@@ -150,6 +150,18 @@ jobs:
             --generate-notes \
             --notes "Based on upstream [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG). Tests passed in run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}."
 
+      # hacs.json sets zip_release, so HACS installs only from this asset; a
+      # release without it fails to install with a 404. Same build as hacs-zip.yml.
+      - name: Build and attach iletcomfort.zip
+        if: steps.up.outputs.needed == 'true' && !inputs.dry_run && github.ref_name == github.event.repository.default_branch
+        env:
+          FORK_TAG: ${{ steps.up.outputs.fork_tag }}
+        run: |
+          rm -f "$RUNNER_TEMP/iletcomfort.zip"
+          (cd custom_components/iletcomfort && zip -r -X "$RUNNER_TEMP/iletcomfort.zip" . -x '__pycache__/*' '*/__pycache__/*' '*.pyc')
+          unzip -l "$RUNNER_TEMP/iletcomfort.zip" | grep -q ' manifest.json$'
+          gh release upload "$FORK_TAG" "$RUNNER_TEMP/iletcomfort.zip" --clobber
+
       - name: Report failure
         if: failure() && !inputs.dry_run
         env:
