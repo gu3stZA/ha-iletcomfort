@@ -12,13 +12,15 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .c3_basic import FEATURE_ECO, FEATURE_SILENT, C3BasicStatus
+from .c3_basic import FEATURE_ECO, FEATURE_SILENT
 from .commands import (
+    HeatPumpCommand,
     SetBoostCommand,
     SetDhwPowerCommand,
     SetEcoModeCommand,
     SetFastDhwCommand,
     SetSilentModeCommand,
+    SetTbhCommand,
     SetZoneCurveCommand,
     SetZonePowerCommand,
 )
@@ -26,11 +28,11 @@ from .const import DOMAIN
 from .coordinator import ILetComfortCoordinator
 from .entity import (
     async_add_kjrh120l_zone1_entities,
-    async_add_when_capable,
+    async_add_supported,
+    async_remove_unsupported,
     build_device_info,
 )
-from .model_profiles import ModelProfile
-from .protocols import HeatPumpState, get_adapter
+from .protocols import HeatPumpState
 
 
 async def async_setup_entry(
@@ -40,7 +42,21 @@ async def async_setup_entry(
 ) -> None:
     """Set up switch entities."""
     coordinator: ILetComfortCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([ILetComfortBoostSwitch(coordinator)])
+    async_add_supported(
+        coordinator,
+        entry,
+        async_add_entities,
+        lambda caps: caps.boost,
+        lambda: [ILetComfortBoostSwitch(coordinator)],
+    )
+    # Boost used to be created for every model; drop it where unsupported.
+    async_remove_unsupported(
+        coordinator,
+        entry,
+        "switch",
+        [boost_unique_id(coordinator.appliance_code)],
+        "boost",
+    )
     async_add_kjrh120l_zone1_entities(
         coordinator,
         entry,
@@ -48,22 +64,24 @@ async def async_setup_entry(
         lambda: [
             ILetComfortKjrh120lZone1PowerSwitch(coordinator),
             ILetComfortKjrh120lDhwPowerSwitch(coordinator),
+            ILetComfortKjrh120lZone1CurveSwitch(coordinator),
+            ILetComfortKjrh120lFastDhwSwitch(coordinator),
+            ILetComfortKjrh120lTbhSwitch(coordinator),
+            ILetComfortKjrh120lSilentSwitch(coordinator),
         ],
     )
-    async_add_when_capable(
+    async_add_supported(
         coordinator,
         entry,
         async_add_entities,
-        is_capable=lambda: isinstance(coordinator.c3_basic_controllable, C3BasicStatus),
-        can_become_capable=lambda: (
-            coordinator.c3_basic_control_enabled
-            and (
-                coordinator.sn8 is None
-                or get_adapter(coordinator.sn8).profile is ModelProfile.ATW
-            )
-        ),
-        build=lambda: _build_c3_switches(coordinator),
+        lambda caps: caps.c3_controls,
+        lambda: _build_c3_switches(coordinator),
     )
+
+
+def boost_unique_id(appliance_code: str) -> str:
+    """Return the Boost switch unique_id (pinned; see test_hardware_corpus)."""
+    return f"{appliance_code}_boost"
 
 
 def _build_c3_switches(coordinator: ILetComfortCoordinator) -> list[SwitchEntity]:
@@ -85,10 +103,10 @@ def _build_c3_switches(coordinator: ILetComfortCoordinator) -> list[SwitchEntity
             lambda state: state.eco_enabled,
         ),
     ]
-    basic = coordinator.c3_basic_controllable
-    if isinstance(basic, C3BasicStatus) and basic.double_zone:
+    caps = coordinator.entity_capabilities
+    if caps.zone2_curve.exists:
         switches.append(ILetComfortC3Zone2CurveSwitch(coordinator))
-    if isinstance(basic, C3BasicStatus) and basic.cap_dhw:
+    if caps.fast_dhw.exists:
         switches.append(ILetComfortC3FastDhwSwitch(coordinator))
     return switches
 
@@ -102,7 +120,7 @@ class ILetComfortBoostSwitch(CoordinatorEntity[ILetComfortCoordinator], SwitchEn
 
     def __init__(self, coordinator: ILetComfortCoordinator) -> None:
         super().__init__(coordinator)
-        self._attr_unique_id = f"{coordinator.appliance_code}_boost"
+        self._attr_unique_id = boost_unique_id(coordinator.appliance_code)
         self._attr_device_info = build_device_info(coordinator)
 
     @property
@@ -118,43 +136,65 @@ class ILetComfortBoostSwitch(CoordinatorEntity[ILetComfortCoordinator], SwitchEn
         await self.coordinator.async_send_command(SetBoostCommand(enabled=False))
 
 
-class ILetComfortKjrh120lZone1PowerSwitch(
+class _ILetComfortKjrh120lSwitch(
     CoordinatorEntity[ILetComfortCoordinator], SwitchEntity
 ):
+    """Base for the KJRH-120L Zone 1 group switches (#69).
+
+    A subclass names its unique_id suffix (``_key``), the ``HeatPumpState``
+    value it shows (``_read``) and the command for on/off (``_command``). The
+    state always comes from the next status read, never from the command.
+    """
+
+    _attr_has_entity_name = True
+    _key: str
+
+    def __init__(self, coordinator: ILetComfortCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.appliance_code}_kjrh120l_{self._key}"
+        self._attr_device_info = build_device_info(coordinator)
+
+    @staticmethod
+    def _read(state: HeatPumpState) -> bool | None:
+        raise NotImplementedError
+
+    @staticmethod
+    def _command(on: bool) -> HeatPumpCommand:
+        raise NotImplementedError
+
+    @property
+    def is_on(self) -> bool | None:
+        state = self.coordinator.data
+        return self._read(state) if state is not None else None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_send_command(self._command(True))
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_send_command(self._command(False))
+
+
+class ILetComfortKjrh120lZone1PowerSwitch(_ILetComfortKjrh120lSwitch):
     """KJRH-120L Zone 1 power, written with field 0x00.
 
     State is status body[8]. The 2026-11-14 capture shows zone1_power_state
     and zone2_power_state following this write while DHW stays untouched.
     """
 
-    _attr_has_entity_name = True
     _attr_name = "Zone 1 Power"
     _attr_icon = "mdi:heating-coil"
+    _key = "zone1_power"
 
-    def __init__(self, coordinator: ILetComfortCoordinator) -> None:
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{coordinator.appliance_code}_kjrh120l_zone1_power"
-        self._attr_device_info = build_device_info(coordinator)
+    @staticmethod
+    def _read(state: HeatPumpState) -> bool | None:
+        return state.zone1_power
 
-    @property
-    def is_on(self) -> bool | None:
-        state = self.coordinator.data
-        return state.zone1_power if state is not None else None
-
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.coordinator.async_send_command(
-            SetZonePowerCommand(zone=1, on=True)
-        )
-
-    async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.coordinator.async_send_command(
-            SetZonePowerCommand(zone=1, on=False)
-        )
+    @staticmethod
+    def _command(on: bool) -> HeatPumpCommand:
+        return SetZonePowerCommand(zone=1, on=on)
 
 
-class ILetComfortKjrh120lDhwPowerSwitch(
-    CoordinatorEntity[ILetComfortCoordinator], SwitchEntity
-):
+class ILetComfortKjrh120lDhwPowerSwitch(_ILetComfortKjrh120lSwitch):
     """KJRH-120L DHW power for dual Zone-1 units, written with field 0x02.
 
     Dual KJRH-120L units expose a read-only Zone-1 climate card, so DHW power
@@ -162,25 +202,103 @@ class ILetComfortKjrh120lDhwPowerSwitch(
     alongside Zone 1 Power (#191).
     """
 
-    _attr_has_entity_name = True
     _attr_name = "DHW Power"
     _attr_icon = "mdi:water-boiler"
+    _key = "dhw_power"
 
-    def __init__(self, coordinator: ILetComfortCoordinator) -> None:
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{coordinator.appliance_code}_kjrh120l_dhw_power"
-        self._attr_device_info = build_device_info(coordinator)
+    @staticmethod
+    def _read(state: HeatPumpState) -> bool | None:
+        return state.dhw_power
 
-    @property
-    def is_on(self) -> bool | None:
-        state = self.coordinator.data
-        return state.dhw_power if state is not None else None
+    @staticmethod
+    def _command(on: bool) -> HeatPumpCommand:
+        return SetDhwPowerCommand(on=on)
 
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.coordinator.async_send_command(SetDhwPowerCommand(on=True))
 
-    async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.coordinator.async_send_command(SetDhwPowerCommand(on=False))
+class ILetComfortKjrh120lZone1CurveSwitch(_ILetComfortKjrh120lSwitch):
+    """KJRH-120L Zone 1 weather curve, written with field 0x36.
+
+    State is status body[16] and body[80]. With the curve on, the unit sets
+    the Zone 1 target from the curve, so Zone 1 Target is unavailable and
+    Mode refuses a change until the curve is known to be off.
+    """
+
+    _attr_name = "Zone 1 Weather Curve"
+    _attr_icon = "mdi:chart-bell-curve-cumulative"
+    _key = "zone1_curve"
+
+    @staticmethod
+    def _read(state: HeatPumpState) -> bool | None:
+        return state.zone1_curve_enabled
+
+    @staticmethod
+    def _command(on: bool) -> HeatPumpCommand:
+        return SetZoneCurveCommand(zone=1, enabled=on)
+
+
+class ILetComfortKjrh120lFastDhwSwitch(_ILetComfortKjrh120lSwitch):
+    """KJRH-120L Fast DHW, written with field 0x0b.
+
+    State is status body[19]. The unit acks the write but drops it unless the
+    tank is below the DHW setpoint, so the switch can stay off after it is
+    turned on.
+    """
+
+    _attr_name = "Fast DHW"
+    _attr_icon = "mdi:water-boiler-alert"
+    _key = "fast_dhw"
+
+    @staticmethod
+    def _read(state: HeatPumpState) -> bool | None:
+        return state.fast_dhw_enabled
+
+    @staticmethod
+    def _command(on: bool) -> HeatPumpCommand:
+        return SetFastDhwCommand(enabled=on)
+
+
+class ILetComfortKjrh120lTbhSwitch(_ILetComfortKjrh120lSwitch):
+    """KJRH-120L tank backup heater (TBH), written with field 0x0a.
+
+    State is status body[18]. Like Fast DHW, the unit drops the request unless
+    the tank is below the DHW setpoint. It holds body[18] at 1 until it
+    receives ``000a0100ff``.
+    """
+
+    _attr_name = "TBH"
+    _attr_icon = "mdi:heating-coil"
+    _key = "tbh"
+
+    @staticmethod
+    def _read(state: HeatPumpState) -> bool | None:
+        return state.tbh_enabled
+
+    @staticmethod
+    def _command(on: bool) -> HeatPumpCommand:
+        return SetTbhCommand(on=on)
+
+
+class ILetComfortKjrh120lSilentSwitch(_ILetComfortKjrh120lSwitch):
+    """KJRH-120L Silent on/off, written as the full group 02 Silent block.
+
+    State is status body[21] (silence_set_state). Each write re-reads
+    subtype 0x05 and sends the whole block copied from that reply. On changes
+    only 0x3a. Off sets 0x3a = 0 and also turns off both Silent timer enables
+    (0x3c, 0x41), as the app does (iOS capture 2026-12-01); the timer times
+    are kept.
+    """
+
+    _attr_name = "Silent Mode"
+    _attr_icon = "mdi:volume-off"
+    _key = "silent"
+
+    @staticmethod
+    def _read(state: HeatPumpState) -> bool | None:
+        return state.silent_enabled
+
+    @staticmethod
+    def _command(on: bool) -> HeatPumpCommand:
+        return SetSilentModeCommand(enabled=on)
 
 
 class _ILetComfortC3Switch(CoordinatorEntity[ILetComfortCoordinator], SwitchEntity):
@@ -194,18 +312,18 @@ class _ILetComfortC3Switch(CoordinatorEntity[ILetComfortCoordinator], SwitchEnti
         self._attr_device_info = build_device_info(coordinator)
 
     @property
-    def _basic(self) -> C3BasicStatus | None:
-        basic = self.coordinator.c3_basic_controllable
-        return basic if isinstance(basic, C3BasicStatus) else None
+    def _controlled(self) -> bool:
+        """Whether C3 basic control is active for the current status."""
+        return self.coordinator.entity_capabilities.c3_controls.available
 
     @property
     def available(self) -> bool:
-        return super().available and self._basic is not None
+        return super().available and self._controlled
 
     def _controlled_value(self, read: Callable[[HeatPumpState], bool | None]) -> bool | None:
         """Read a domain value only while C3 basic control is active."""
         state = self.coordinator.data
-        if self._basic is None or state is None:
+        if not self._controlled or state is None:
             return None
         return read(state)
 
@@ -245,8 +363,10 @@ class ILetComfortC3Zone2CurveSwitch(_ILetComfortC3Switch):
 
     @property
     def available(self) -> bool:
-        basic = self._basic
-        return super().available and basic is not None and basic.double_zone
+        return (
+            super().available
+            and self.coordinator.entity_capabilities.zone2_curve.available
+        )
 
     @property
     def is_on(self) -> bool | None:

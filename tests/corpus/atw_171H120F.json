@@ -94,6 +94,39 @@
     }
   },
   {
+    "id": "atw_nordis_75byte_active_schedule_issue120",
+    "source_issue": "#120",
+    "hardware": "NØRDIS (27-byte status + 75-byte active-schedule 0x02 template)",
+    "sn8": "171H120F",
+    "expected_profile": "atw",
+    "expected_variant": "atw_27_byte",
+    "expected_atw_0x02_placeholder": true,
+    "frames": {
+      "0x01": "01,0d,17,a1,03,03,21,1e,28,30,37,19,19,05,37,19,19,05,3c,22,3c,14,27,00,60,05,00",
+      "0x02": "02,05,05,2d,06,00,07,1e,03,1e,07,00,00,00,05,2d,14,00,16,00,03,1c,00,0a,06,32,03,1e,00,00,00,00,03,1e,00,00,00,00,00,03,1e,00,00,00,00,03,1e,00,00,00,00,03,1e,00,00,00,00,03,1e,00,00,00,00,03,1e,00,00,00,00,03,1e,00,00,00,00"
+    },
+    "expected_status": {
+      "mode": 1,
+      "mode_name": "Heat",
+      "set_temperature": 40,
+      "t5s_def": 33.0,
+      "box_bottom_temp": 39.0,
+      "error_code": 0
+    },
+    "expected_sensors": {
+      "th_temp": 39.0,
+      "t4_temp": null,
+      "t3_temp": null,
+      "t2_temp": null,
+      "t2b_temp": null,
+      "t1_temp": null,
+      "twin_temp": null,
+      "twout_temp": null,
+      "odu_current": null,
+      "odu_voltage": null
+    }
+  },
+  {
     "id": "atw_rotenso_25byte_issue124",
     "source_issue": "#124",
     "hardware": "Rotenso Aquami (25-byte body[2]=0x15 + 38-byte 0x02 placeholder)",
@@ -130,16 +163,18 @@
     "expected_variant": "atw_25_byte",
     "expected_atw_0x02_placeholder": true,
     "frames": {
-      "0x01": "01,08,11,50,03,03,23,28,32,30,41,23,19,05,41,23,19,05,3c,22,3c,14,19,00,80",
+      "0x01": "01,00,77,91,03,03,32,1e,36,26,41,23,19,05,37,19,19,05,3c,22,3c,14,29,00,80",
       "0x02": "02,0a,03,28,05,00,0c,00,05,36,16,00,06,00,03,28,0c,00,10,00,05,34,11,00,14,00,03,28,16,00,05,00,03,28,00,00,00,00"
     },
     "expected_status": {
-      "set_temperature": 50,
-      "box_bottom_temp": 25.0,
+      "mode_name": "Off",
+      "set_temperature": 54,
+      "t5s_def": 50.0,
+      "box_bottom_temp": 41.0,
       "error_code": 0
     },
     "expected_sensors": {
-      "th_temp": 25.0,
+      "th_temp": 41.0,
       "t4_temp": null,
       "twin_temp": null
     }
@@ -159,7 +194,7 @@
     },
     "expected_status": {
       "set_temperature": 50,
-      "box_bottom_temp": 25.0,
+      "box_bottom_temp": null,
       "comp_total_run_hours": 2432,
       "atw_silent_mode": true,
       "atw_silent_level": 1,
@@ -167,6 +202,31 @@
       "atw_eco_mode": true,
       "atw_eco_timer": true,
       "error_code": 0
+    }
+  },
+  {
+    "id": "atw_italtherm_hydrablock_no_dhw_issue138",
+    "source_issue": "#138",
+    "hardware": "Italtherm Hydrablock 12 M (25-byte [2]=0x73, no DHW, body[22]=0xf1)",
+    "sn8": "171H120F",
+    "expected_profile": "atw",
+    "expected_variant": "atw_25_byte",
+    "expected_atw_0x02_placeholder": true,
+    "frames": {
+      "0x01": "01,00,73,90,03,03,23,1e,31,78,3c,23,19,05,37,19,19,05,3c,22,3c,28,f1,00,00",
+      "0x02": "02,00,03,00,00,00,00,00,03,00,00,00,00,00,03,00,00,00,00,00,03,00,00,00,00,00,03,00,00,00,00,00,03,00,00,00,00,00"
+    },
+    "expected_status": {
+      "mode_name": "Off",
+      "set_temperature": 49,
+      "t5s_def": 35.0,
+      "box_bottom_temp": null,
+      "error_code": 0
+    },
+    "expected_sensors": {
+      "th_temp": null,
+      "t4_temp": null,
+      "twin_temp": null
     }
   },
   {
@@ -269,6 +329,54 @@
       "t1_temp": 29.0,
       "th_temp": 44.0,
       "water_flow": 87
+    }
+  },
+  {
+    "id": "atw_hyundai_25byte_e8_fault_push_issue129",
+    "source_issue": "#129",
+    "hardware": "Hyundai HPSI-Split 12 kW (25-byte status, MQTT push in phone app mode); 0x04 is the last energy push before the fault (14:05:25)",
+    "sn8": "171H120F",
+    "expected_profile": "atw",
+    "expected_variant": "atw_25_byte",
+    "frames": {
+      "0x01": "01,01,75,90,03,03,2f,1e,32,30,41,23,19,05,37,19,19,05,3c,22,3c,14,41,45,00",
+      "0x04": "04,00,00,00,37,fc,00,00,7f,61,fd,2f,1e,32,30,ff,ff,01,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,ef,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,1e,00,00"
+    },
+    "expected_status": {
+      "mode": 1,
+      "mode_name": "Heat",
+      "set_temperature": 50,
+      "t5s_def": 47.0,
+      "box_bottom_temp": 65.0,
+      "error_code": 69,
+      "comp_running": null,
+      "ibh_running": false,
+      "atw_operation_flags": 0,
+      "atw_dhw_active": false,
+      "total_kwh": 14332,
+      "total_thermal_kwh": 32609
+    }
+  },
+  {
+    "id": "atw_hyundai_25byte_e8_cleared_push_issue129",
+    "source_issue": "#129",
+    "hardware": "Hyundai HPSI-Split 12 kW (25-byte status, MQTT push in phone app mode)",
+    "sn8": "171H120F",
+    "expected_profile": "atw",
+    "expected_variant": "atw_25_byte",
+    "frames": {
+      "0x01": "01,01,75,90,03,03,2f,1e,32,30,41,23,19,05,37,19,19,05,3c,22,3c,14,41,00,00"
+    },
+    "expected_status": {
+      "mode": 1,
+      "mode_name": "Heat",
+      "set_temperature": 50,
+      "t5s_def": 47.0,
+      "box_bottom_temp": 65.0,
+      "error_code": 0,
+      "comp_running": null,
+      "ibh_running": null,
+      "atw_dhw_active": null
     }
   }
 ]

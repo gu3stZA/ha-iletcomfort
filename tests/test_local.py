@@ -310,7 +310,8 @@ async def test_local_mode_overrides_phone_app_restrictions(hass: HomeAssistant):
     entry = _entry({**LOCAL_OPTIONS, CONF_OPERATION_MODE: OPERATION_MODE_PHONE_APP})
     entry.add_to_hass(hass)
     coord = ILetComfortCoordinator(hass, entry)
-    assert coord._push_enabled is False
+    assert coord._phone_app is False
+    assert coord._push_requested is False
 
     coord.async_request_refresh = AsyncMock()
     with patch.object(coord.local_transport, "send_hex_command", return_value=LAN_STATUS.hex()) as send:
@@ -344,8 +345,8 @@ async def test_sn8_falls_back_to_persisted_value(hass: HomeAssistant):
 async def test_discovered_sn8_is_persisted(hass: HomeAssistant):
     entry = _entry()
     entry.add_to_hass(hass)
-    coord = ILetComfortCoordinator(hass, entry)
-    coord.client = MagicMock()
+    with patch("custom_components.iletcomfort.coordinator.ILetComfortClient"):
+        coord = ILetComfortCoordinator(hass, entry)
     coord.client.list_appliances.return_value = [
         {"applianceCode": str(DEVICE_ID), "sn8": "171000AU"},
     ]
@@ -370,8 +371,8 @@ async def test_local_mode_survives_cloud_login_failure(hass: HomeAssistant):
 async def test_cloud_mode_still_fails_on_login_failure(hass: HomeAssistant):
     entry = _entry()
     entry.add_to_hass(hass)
-    coord = ILetComfortCoordinator(hass, entry)
-    coord.client = MagicMock()
+    with patch("custom_components.iletcomfort.coordinator.ILetComfortClient"):
+        coord = ILetComfortCoordinator(hass, entry)
     coord.client.load_token.return_value = False
     coord.client.login.side_effect = ApiError("cloud down")
     with pytest.raises(ApiError):
@@ -478,7 +479,6 @@ async def test_options_cloud_mode_needs_no_lan_fields(hass: HomeAssistant):
         },
     )
     assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
-    assert entry.options == {
-        CONF_OPERATION_MODE: OPERATION_MODE_HA_PRIMARY,
-        CONF_CONNECTION_MODE: CONNECTION_MODE_CLOUD,
-    }
+    assert entry.options[CONF_OPERATION_MODE] == OPERATION_MODE_HA_PRIMARY
+    assert entry.options[CONF_CONNECTION_MODE] == CONNECTION_MODE_CLOUD
+    assert not any(k.startswith("local_") for k in entry.options)

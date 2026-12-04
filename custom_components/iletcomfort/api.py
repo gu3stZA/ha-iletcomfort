@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .c3_basic import C3BasicStatus
 from .c3_frame import (
     DEVICE_TYPE_C3,
     SENSOR_DISCONNECTED,
@@ -39,6 +40,15 @@ from .cloud import (
     sign_v1,
     sign_v2,
 )
+
+if TYPE_CHECKING:
+    # The dialect modules import this one, so their sub-structs are only
+    # imported for type checking (annotations are lazy). Consequence:
+    # ``typing.get_type_hints(ITSStatus)`` raises NameError at runtime; use
+    # ``dataclasses.fields`` / ``protocols.flatten_status`` for introspection.
+    from .protocols.atw import AtwFeatureStatus
+    from .protocols.kjrh120l import Kjrh120lStatus
+    from .protocols.kjrh120l2 import Kjrh120l2Status
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -162,7 +172,9 @@ class ITSStatus:
     force_heat_valid: bool = False
     sterilize_valid: bool = False
     comp_running: bool | None = False
-    ibh_running: bool = False
+    # None (unknown) on dialects that have no IBH signal in their frames
+    # (ATW, KJRH-120L, KJR-86T3).
+    ibh_running: bool | None = False
     sterilize_running: bool = False
     status_flags_raw: int = 0
     enable_flags_1: int = 0
@@ -174,7 +186,8 @@ class ITSStatus:
     sterilize_min: int = 0
     sterilize_temperature: float | None = None
     sterilize_cycle_days: int = 0
-    error_code: int = 0
+    # 0 = no fault. None = unknown: the dialect has no mapped fault field (#319).
+    error_code: int | None = 0
     heat_pump_work_temp_limit: float | None = None
     vacation_start_year: int = 0
     vacation_start_month: int = 0
@@ -189,34 +202,37 @@ class ITSStatus:
     pressure_h: int | None = None
     pressure_l: int | None = None
     comp_frq: int | None = None
-    total_kwh: int | None = None
+    total_kwh: float | None = None
     total_thermal_kwh: int | None = None
     comp_total_run_hours: int | None = None
+    # ATW 0x10 / 0x0A live values matched to the wired controller (#341, #366).
+    comp_target_frq: int | None = None
+    comp_current: int | None = None
+    comp_run_minutes: int | None = None
+    fan_speed_rpm: int | None = None
+    unit_capacity_kw: float | None = None
+    instant_power_kw: float | None = None
+    instant_renew_power_kw: float | None = None
     fan_total_run_hours: int = 0
-    # KJRH-120L dual variant's separate DHW target (status body[15], issue #5).
-    kjrh120l_dhw_setpoint: float | None = None
-    # KJRH-120L Zone 1 fields from the subtype 0x01 body, decoded on every
-    # KJRH-120L frame regardless of body[8:10] (app capture 2026-11-12/14).
-    kjrh120l_zone1_power: bool | None = None  # body[8]
-    kjrh120l_dhw_power: bool | None = None  # body[10]
-    kjrh120l_run_mode: int | None = None  # body[11], heat=3, cool=2
-    kjrh120l_zone1_setpoint: float | None = None  # body[12]
-    kjrh120l_zone1_heat_max: int | None = None  # body[37]
-    kjrh120l_zone1_heat_min: int | None = None  # body[38]
-    kjrh120l_zone1_cool_max: int | None = None  # body[39]
-    kjrh120l_zone1_cool_min: int | None = None  # body[40]
-    # KJRH-120L outdoor ambient temp (status body[57] - 196; #148/#142/#136/#119).
-    kjrh120l_outdoor_temp: float | None = None
-    # ATW subtype 0x05 (Silent/Super-Silent) and 0x07/0x05 (ECO) decoded state (#139/#188).
-    atw_silent_mode: bool | None = None
-    atw_silent_level: int | None = None  # 0=Off, 1=Level 1, 2=Level 2 (Super Silent)
-    atw_silent_super_selected: bool | None = None  # raw bit 3 (retained even when OFF)
-    atw_eco_mode: bool | None = None
-    atw_eco_timer: bool | None = None
-    # Standard Midea C3 basic status (``c3_basic.C3BasicStatus``) when an ATW
-    # (sn8 171H120F) status frame matches that layout; None otherwise.
-    c3_basic: Any = None
+    # Per-dialect sub-structs (#236). Diagnostics flattens them back to the
+    # flat ``kjrh120l_*`` / ``atw_*`` keys (``protocols.flatten_status``).
+    # KJRH-120L (sn8 17100003) subtype 0x01 fields; None on other dialects.
+    kjrh120l: Kjrh120lStatus | None = None
+    # ATW subtype 0x05 (Silent/Super-Silent) and 0x07/0x05 (ECO) state
+    # (#139/#188); None until one of those frames is overlaid.
+    atw: AtwFeatureStatus | None = None
+    # Standard Midea C3 basic status when an ATW (sn8 171H120F) status frame
+    # matches that layout; None otherwise.
+    c3_basic: C3BasicStatus | None = None
+    # KJRH-120L2 (sn8 17100007) page 0x2010 / 0x2F12 fields for diagnostics
+    # (#272); None on other dialects.
+    kjrh120l2: Kjrh120l2Status | None = None
     raw_body: bytes = field(default_factory=bytes, repr=False)
+
+
+def valid_u16_counter(value: int) -> bool:
+    """Return whether a 16-bit ITS cumulative counter is a real reading (#234)."""
+    return 0 < value < 0xFFFF
 
 
 def decode_its_status(body: bytearray) -> ITSStatus:
@@ -290,8 +306,17 @@ def decode_its_status(body: bytearray) -> ITSStatus:
         status.pressure_h = (body[d + 37] << 8) | body[d + 38]
         status.pressure_l = (body[d + 39] << 8) | body[d + 40]
         status.comp_frq = (body[d + 41] << 8) | body[d + 42]
-        status.total_kwh = (body[d + 43] << 8) | body[d + 44]
-        status.comp_total_run_hours = (body[d + 45] << 8) | body[d + 46]
+        # Both counters feed TOTAL_INCREASING sensors. A unit that does not
+        # report energy sends 0, and 0xFFFF is the 16-bit "absent" value, so
+        # both stay unknown (None): publishing them would record a meter reset
+        # or a spike in HA statistics (#234, #252). No real frame has shown a
+        # wrap at 0xFFFF; HA's own reset handling covers one if it happens.
+        total_kwh = (body[d + 43] << 8) | body[d + 44]
+        if valid_u16_counter(total_kwh):
+            status.total_kwh = total_kwh
+        comp_hours = (body[d + 45] << 8) | body[d + 46]
+        if valid_u16_counter(comp_hours):
+            status.comp_total_run_hours = comp_hours
         status.fan_total_run_hours = (body[d + 47] << 8) | body[d + 48]
 
     # Some models (e.g. MSC-70D2N8-A, issue #11) leave the status-flag byte at 0
@@ -328,6 +353,11 @@ class ITSSensors:
     twin_temp: float | None = None
     twout_temp: float | None = None
     t1_temp: float | None = None
+    # Compressor suction (Th, ATW 0x10 body[47], #366; KJRH-120L2 0x2F10 body[43..44], #272).
+    # Not th_temp: that field is the DHW tank in this integration.
+    suction_temp: float | None = None
+    # Buffer tank temperature (TBt, KJRH-120L2 0x2F10 body[137..138], #272).
+    buffer_tank_temp: float | None = None
     odu_current: float | None = None
     odu_voltage: int | None = None
     dc_current: int | None = None
@@ -455,57 +485,39 @@ class ILetComfortClient(DollinCloudClient):
         """Query heat pump status (subtype 0x01).
 
         ``sn8`` is the appliance's model-code serial prefix. When it maps to a
-        model-specific decode profile (see ``model_profiles``) the raw frame is
+        model-specific decode profile (see ``protocols``) the raw frame is
         re-decoded via that profile's status layout; an unknown/None sn8 uses
         the STANDARD decode unchanged.
 
         The query command itself is also profile-aware: the KJRH-120L's cloud
         rejects the standard long C3 query frame (code 1214) and needs a short
         ``ffff<ss><ss><ss>ff`` form, so the command is built via
-        ``build_query_command``. Other profiles keep the standard frame.
+        the dialect's ``build_query``. Other profiles keep the standard frame.
         """
         # Imported lazily to avoid a circular import (protocols imports api).
-        from .protocols import get_adapter
+        from .protocols import get_adapter, run_read_plan
 
-        adapter = get_adapter(sn8)
-        command = adapter.build_query(0x01)
-        response_hex = self.send_hex_command(appliance_code, command)
-        _LOGGER.debug("query_status raw response: %s", response_hex)
-        raw = parse_hex_response(response_hex)
-        _body_type, body = extract_c3_body(raw)
-        if len(body) < STATUS_MIN_BODY_LEN:
-            raise ApiError(
-                f"Status query returned a truncated frame "
-                f"({len(body)} body bytes); device may be offline or "
-                f"unsupported. Raw: {response_hex}"
-            )
-        status = decode_its_status(body)
-        return adapter.decode_status(status)
+        plan = get_adapter(sn8).plan_status_read()
+        return run_read_plan(
+            plan, lambda command: self.query_hex_command(appliance_code, command)
+        )
 
     def query_sensors(
         self, appliance_code: str, sn8: str | None = None,
     ) -> ITSSensors:
-        """Query heat pump sensors (subtype 0x02).
+        """Query heat pump sensors (subtype 0x02 or dialect-owned read plan).
 
-        ``sn8`` selects the query-command encoding: the KJRH-120L's cloud
-        rejects the standard long C3 query frame (code 1214) and needs a short
-        ``ffff<ss><ss><ss>ff`` form. Unknown/None sn8 uses the standard frame.
+        ``sn8`` selects the dialect's read plan: standard/ATW/AQUAPURA query
+        subtype 0x02, KJRH-120L uses the short ``ffff020202ff`` form, and
+        KJR-86T3 reads tables 1000 + 900, and KJRH-120L2 reads page 0x2F10.
         """
         # Imported lazily to avoid a circular import (protocols imports api).
-        from .protocols import get_adapter
+        from .protocols import get_adapter, run_read_plan
 
-        command = get_adapter(sn8).build_query(0x02)
-        response_hex = self.send_hex_command(appliance_code, command)
-        _LOGGER.debug("query_sensors raw response: %s", response_hex)
-        raw = parse_hex_response(response_hex)
-        _body_type, body = extract_c3_body(raw)
-        if len(body) < SENSORS_MIN_BODY_LEN:
-            raise ApiError(
-                f"Sensors query returned a truncated frame "
-                f"({len(body)} body bytes); device may be offline or "
-                f"unsupported. Raw: {response_hex}"
-            )
-        return decode_its_sensors(body)
+        plan = get_adapter(sn8).plan_sensors_read()
+        return run_read_plan(
+            plan, lambda command: self.query_hex_command(appliance_code, command)
+        )
 
     def _query_c3_subtype(
         self,
@@ -515,11 +527,23 @@ class ILetComfortClient(DollinCloudClient):
         expected_types: tuple[int, ...],
         min_len: int,
         label: str,
+        command: str | None = None,
     ) -> bytes:
-        """Query a C3 extended subtype and validate its response header and length."""
-        command = build_c3_query(subtype)
-        response_hex = self.send_hex_command(appliance_code, command)
-        _LOGGER.debug("%s raw response: %s", label, response_hex)
+        """Query a C3 extended subtype and validate its response header and length.
+
+        ``command`` is the wire query; None sends the standard C3 query.
+        """
+        if command is None:
+            command = build_c3_query(subtype)
+        response_hex = self.query_hex_command(appliance_code, command)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            # Imported lazily to avoid a circular import (protocols imports api).
+            from .protocols.redact import redact_frame_hex_for_log
+
+            # A 0x10 reply holds the unit serial: log the masked form only.
+            _LOGGER.debug(
+                "%s raw response: %s", label, redact_frame_hex_for_log(response_hex)
+            )
         raw = parse_hex_response(response_hex)
         body_type, body = extract_c3_body(raw)
         if body_type not in expected_types or len(body) < min_len:
@@ -529,21 +553,61 @@ class ILetComfortClient(DollinCloudClient):
             )
         return bytes(body)
 
+    def query_kjrh120l_silent(self, appliance_code: str) -> bytes:
+        """Query the KJRH-120L subtype 0x05 Silent block with the short query (#69).
+
+        The reply must be the full group 02 block 0x3a..0x45
+        (``kjrh120l_silent_block``); any other reply is an ``ApiError``, so the
+        probe runner disables the probe for the session before a first valid
+        reply. The text gives only the body length, never the reply.
+        """
+        from .protocols.kjrh120l import (
+            KJRH120L_SILENT_MIN_LEN,
+            KJRH120L_SILENT_SUBTYPE,
+            build_kjrh120l_query,
+            kjrh120l_silent_block,
+        )
+
+        label = "KJRH-120L silent (0x05)"
+        body = self._query_c3_subtype(
+            appliance_code,
+            KJRH120L_SILENT_SUBTYPE,
+            expected_types=(KJRH120L_SILENT_SUBTYPE,),
+            min_len=KJRH120L_SILENT_MIN_LEN,
+            label=label,
+            command=build_kjrh120l_query(KJRH120L_SILENT_SUBTYPE),
+        )
+        try:
+            kjrh120l_silent_block(body)
+        except ValueError as err:
+            raise ApiError(
+                f"{label} returned a reply that is not the Silent block "
+                f"({len(body)} body bytes)"
+            ) from err
+        return body
+
     def query_atw_unit_params(self, appliance_code: str) -> bytes:
         """Query ATW subtype 0x10 unit parameters for live telemetry (#120)."""
-        from .model_profiles import ATW_UNIT_PARAMS_MIN_LEN, ATW_UNIT_PARAMS_SUBTYPE
-
-        return self._query_c3_subtype(
-            appliance_code,
+        from .protocols.atw import (
+            ATW_UNIT_PARAMS_MIN_LEN,
             ATW_UNIT_PARAMS_SUBTYPE,
-            expected_types=(ATW_UNIT_PARAMS_SUBTYPE,),
-            min_len=ATW_UNIT_PARAMS_MIN_LEN,
-            label="ATW unit_params (0x10)",
+            mask_atw_unit_params_serial,
+        )
+
+        # The reply holds the unit serial from body[96]; never return it.
+        return mask_atw_unit_params_serial(
+            self._query_c3_subtype(
+                appliance_code,
+                ATW_UNIT_PARAMS_SUBTYPE,
+                expected_types=(ATW_UNIT_PARAMS_SUBTYPE,),
+                min_len=ATW_UNIT_PARAMS_MIN_LEN,
+                label="ATW unit_params (0x10)",
+            )
         )
 
     def query_atw_hmi_params(self, appliance_code: str) -> bytes:
         """Query ATW subtype 0x0A HMI parameters for compressor run hours (#120)."""
-        from .model_profiles import ATW_HMI_PARAMS_MIN_LEN, ATW_HMI_PARAMS_SUBTYPE
+        from .protocols.atw import ATW_HMI_PARAMS_MIN_LEN, ATW_HMI_PARAMS_SUBTYPE
 
         return self._query_c3_subtype(
             appliance_code,
@@ -555,7 +619,7 @@ class ILetComfortClient(DollinCloudClient):
 
     def query_atw_silent(self, appliance_code: str) -> bytes:
         """Query ATW subtype 0x05 Silent / Super-Silent state (#139/#188)."""
-        from .model_profiles import ATW_SILENT_MIN_LEN, ATW_SILENT_SUBTYPE
+        from .protocols.atw import ATW_SILENT_MIN_LEN, ATW_SILENT_SUBTYPE
 
         return self._query_c3_subtype(
             appliance_code,
@@ -567,7 +631,7 @@ class ILetComfortClient(DollinCloudClient):
 
     def query_atw_eco(self, appliance_code: str) -> bytes:
         """Query ATW subtype 0x07 (or shared 0x05) ECO state (#139/#188)."""
-        from .model_profiles import (
+        from .protocols.atw import (
             ATW_ECO_MIN_LEN,
             ATW_ECO_SUBTYPE,
             ATW_SILENT_SUBTYPE,

@@ -30,18 +30,10 @@ from custom_components.iletcomfort.const import (
     DOMAIN,
     REGION_US,
 )
-from custom_components.iletcomfort.model_profiles import (
-    KJRH120L_SN8,
-    apply_profile_to_status,
-    decode_kjrh120l_status,
-    resolve_profile,
-)
+from custom_components.iletcomfort.protocols import get_adapter, run_write_plan, WriteContext
+from custom_components.iletcomfort.protocols.kjrh120l import decode_kjrh120l_status
+from custom_components.iletcomfort.protocols.profile import KJRH120L_SN8
 from custom_components.iletcomfort.number import ILetComfortKjrh120lZone1Setpoint
-from custom_components.iletcomfort.protocols import (
-    WriteContext,
-    get_adapter,
-    run_write_plan,
-)
 from custom_components.iletcomfort.select import ILetComfortKjrh120lModeSelect
 from custom_components.iletcomfort.switch import (
     ILetComfortKjrh120lDhwPowerSwitch,
@@ -163,14 +155,15 @@ def test_zone1_number_keeps_previous_unique_id_and_name():
 
 
 @pytest.mark.parametrize(
-    ("run_mode", "expected"), [(3, "heat"), (2, "cool"), (1, None), (0, None), (4, None)]
+    ("run_mode", "expected"),
+    [(3, "heat"), (2, "cool"), (5, "auto"), (1, None), (0, None), (4, None)],
 )
-def test_mode_select_reports_heat_and_cool_only(run_mode, expected):
+def test_mode_select_reports_heat_cool_and_auto_only(run_mode, expected):
     entity = ILetComfortKjrh120lModeSelect(
         _coordinator(_with(KJRH120L_SNAPSHOT_A, b11=run_mode))
     )
 
-    assert entity.options == ["heat", "cool"]
+    assert entity.options == ["heat", "cool", "auto"]
     assert entity.current_option == expected
 
 
@@ -222,7 +215,7 @@ async def test_mode_select_refuses_unknown_option():
     entity = ILetComfortKjrh120lModeSelect(_coordinator(KJRH120L_SNAPSHOT_A))
 
     with pytest.raises(HomeAssistantError):
-        await entity.async_select_option("auto")
+        await entity.async_select_option("dry")
 
     entity.coordinator.async_execute_plan.assert_not_awaited()
 
@@ -320,9 +313,7 @@ _NEW_ENTITIES = (
 
 
 def _status_for(sn8: str | None, body: bytes):
-    return apply_profile_to_status(
-        resolve_profile(sn8), decode_its_status(bytearray(body))
-    )
+    return get_adapter(sn8).decode_status(decode_its_status(bytearray(body)))
 
 
 @pytest.fixture
@@ -387,6 +378,16 @@ def _existing_entities_present(hass: HomeAssistant) -> bool:
     )
 
 
+def _kjrh_entities_present(hass: HomeAssistant) -> bool:
+    """KJRH-120L keeps its climate but has no Boost or Silent Mode (#192)."""
+    registry = er.async_get(hass)
+    return (
+        registry.async_get_entity_id("climate", DOMAIN, "APPL1_climate") is not None
+        and registry.async_get_entity_id("select", DOMAIN, "APPL1_mute") is None
+        and registry.async_get_entity_id("switch", DOMAIN, "APPL1_boost") is None
+    )
+
+
 async def test_dual_unit_gets_entities_at_setup_and_latches_without_reload(
     hass: HomeAssistant, mock_client
 ):
@@ -403,10 +404,10 @@ async def test_dual_unit_gets_entities_at_setup_and_latches_without_reload(
     assert hass.states.get(ids["APPL1_kjrh120l_mode"]).state == "heat"
     assert hass.states.get(ids["APPL1_kjrh120l_zone1_power"]).state == STATE_ON
     assert hass.states.get(ids["APPL1_kjrh120l_dhw_power"]).state == STATE_ON
-    assert _existing_entities_present(hass)
+    assert _kjrh_entities_present(hass)
 
 
-@pytest.mark.parametrize("sn8", [None, "171H120F", "171000AU", "17100007"])
+@pytest.mark.parametrize("sn8", [None, "171H120F", "171000AU"])
 async def test_non_kjrh_unit_gets_no_zone1_entities_even_with_flag(
     hass: HomeAssistant, mock_client, sn8
 ):
@@ -430,7 +431,7 @@ async def test_never_dual_kjrh_unit_gets_no_zone1_entities(
 
     assert CONF_KJRH120L_ZONE1_CAPABLE not in entry.data
     assert not any(_entity_ids(hass).values())
-    assert _existing_entities_present(hass)
+    assert _kjrh_entities_present(hass)
 
 
 async def test_latched_unit_restarting_with_zone_off_keeps_entities_available(

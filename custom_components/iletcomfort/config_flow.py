@@ -25,12 +25,16 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
+from . import const, energy_sync
 from .api import ApiError, AuthError, ILetComfortClient
+from .session import DollinSessionManager, MemoryTokenStore
 from .const import (
     CONF_APPLIANCE_CODE,
     CONF_CONNECTION_MODE,
     CONF_C3_BASIC_CONTROL,
     CONF_ENABLE_MQTT_PUSH,
+    CONF_ENERGY_HISTORY,
+    CONF_HA_PRIMARY_PUSH,
     CONF_LOCAL_HOST,
     CONF_LOCAL_KEY,
     CONF_LOCAL_TOKEN,
@@ -41,6 +45,8 @@ from .const import (
     DEFAULT_CONNECTION_MODE,
     DEFAULT_C3_BASIC_CONTROL,
     DEFAULT_ENABLE_MQTT_PUSH,
+    DEFAULT_ENERGY_HISTORY,
+    DEFAULT_HA_PRIMARY_PUSH,
     LOCAL_PORT,
     DEFAULT_OPERATION_MODE,
     DEFAULT_REGION,
@@ -52,7 +58,7 @@ from .const import (
     REGION_US,
 )
 from .local import async_validate_local
-from .model_profiles import ModelProfile, resolve_profile
+from .protocols import get_adapter
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -110,12 +116,17 @@ class ILetComfortConfigFlow(ConfigFlow, domain=DOMAIN):
             api_base = REGION_URLS.get(region, REGION_URLS[DEFAULT_REGION])
 
             client = ILetComfortClient(api_base=api_base)
+            session = DollinSessionManager(
+                client,
+                email=email,
+                password=password,
+                token_store=MemoryTokenStore(),
+                run_blocking=self.hass.async_add_executor_job,
+            )
             appliances: list[dict[str, Any]] | None = None
 
             try:
-                await self.hass.async_add_executor_job(
-                    client.login, email, password,
-                )
+                await session.async_login()
             except AuthError as err:
                 _LOGGER.warning("Auth error during login: %s", err)
                 errors["base"] = "invalid_auth"
@@ -131,9 +142,7 @@ class ILetComfortConfigFlow(ConfigFlow, domain=DOMAIN):
 
             if not errors:
                 try:
-                    appliances = await self.hass.async_add_executor_job(
-                        client.list_appliances,
-                    )
+                    appliances = await session.async_discover_appliances()
                 except requests.exceptions.RequestException as err:
                     _LOGGER.warning("Network error during device discovery: %s", err)
                     errors["base"] = "cannot_connect"
@@ -229,13 +238,20 @@ class ILetComfortOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None,
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        offer_c3_control = self._offers_c3_basic_control()
+        offer_energy = self._offers_energy_history()
+        offer_primary_push = self._offers_primary_push()
         if user_input is not None:
             data = dict(user_input)
             options = self.config_entry.options
-            if not self._offers_c3_basic_control() and CONF_C3_BASIC_CONTROL in options:
+            if not offer_c3_control and CONF_C3_BASIC_CONTROL in options:
                 # Keep an earlier choice when the field is not shown (e.g.
                 # the model code is not known yet).
                 data[CONF_C3_BASIC_CONTROL] = options[CONF_C3_BASIC_CONTROL]
+            if not offer_energy and CONF_ENERGY_HISTORY in options:
+                data[CONF_ENERGY_HISTORY] = options[CONF_ENERGY_HISTORY]
+            if not offer_primary_push and CONF_HA_PRIMARY_PUSH in options:
+                data[CONF_HA_PRIMARY_PUSH] = options[CONF_HA_PRIMARY_PUSH]
             if data.get(CONF_CONNECTION_MODE) == CONNECTION_MODE_LOCAL:
                 errors = await self._async_validate_local(data)
             else:
@@ -341,10 +357,50 @@ class ILetComfortOptionsFlow(OptionsFlow):
                     ),
                 )
             ] = bool
+        if self._offers_primary_push():
+            fields[
+                vol.Required(
+                    CONF_HA_PRIMARY_PUSH,
+                    default=options.get(
+                        CONF_HA_PRIMARY_PUSH, DEFAULT_HA_PRIMARY_PUSH
+                    ),
+                )
+            ] = bool
+        if self._offers_energy_history():
+            fields[
+                vol.Required(
+                    CONF_ENERGY_HISTORY,
+                    default=options.get(
+                        CONF_ENERGY_HISTORY, DEFAULT_ENERGY_HISTORY
+                    ),
+                )
+            ] = bool
         return vol.Schema(fields)
 
-    def _offers_c3_basic_control(self) -> bool:
-        """Offer C3 basic control only for loaded sn8 171H120F (ATW) units."""
+    def _offers_energy_history(self) -> bool:
+        """Offer the energy-history import only where it can run (#278).
+
+        The account region must have energy hosts, and the vendor label time
+        rule must be known (it is not yet, #281).
+        """
+        region = self.config_entry.data.get(CONF_REGION, DEFAULT_REGION)
+        return energy_sync.energy_history_available(region)
+
+    def _offers_primary_push(self) -> bool:
+        """Offer MQTT push in HA-primary mode only where the dialect allows it (#313).
+
+        One form holds the operation mode and this field, so the field is
+        shown in both modes; phone app mode always listens for push and
+        ignores it.
+        """
+        if not const.PRIMARY_PUSH_AVAILABLE:
+            return False
         coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
         sn8 = getattr(coordinator, "sn8", None)
-        return resolve_profile(sn8) is ModelProfile.ATW
+        return get_adapter(sn8).supports_primary_push
+
+    def _offers_c3_basic_control(self) -> bool:
+        """Offer C3 basic control only where the loaded unit's dialect supports it."""
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+        sn8 = getattr(coordinator, "sn8", None)
+        return get_adapter(sn8).offers_c3_basic_control

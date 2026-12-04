@@ -18,10 +18,13 @@ is laid out like the standard Midea C3 basic body (midea-local
     [14..17] zone2 heat max/min, cool max/min
     [18..19] room max/min × 2         [20..21] DHW max/min
     [22] DHW tank actual °C           [23] error code
+    [24] flags (midea-local offset 23): 0x80 TBH control,
+         0x40 HMI energy-analysis setting, 0x20 system energy analysis.
+         Not an error code. Diagnostics only; no behaviour depends on it.
 
 Which byte holds the setpoint the official app displays is **not** settled
 for every unit (see #124), so the decoder only exposes the raw fields; the
-profile decoder in ``model_profiles`` decides what entities show.
+ATW dialect (``protocols/atw.py``) decides what entities show.
 
 Writes (hardware-validated on a Rotenso Aquami, EU cloud, 2026-11-17; each
 change sent once, verified by re-query and reverted) use the standard Midea
@@ -35,11 +38,13 @@ C3 SET with the same AA header as the status query (``c3_frame.build_c3_frame``)
   0.5 °C resolution), plus DHW target/power/fast DHW (gated on ``cap_dhw``)
   and Zone-1/Zone-2 curve and power. Refuses mode changes and Zone Heat writes
   while the unit is in Cool mode.
-* silence SET — body ``05`` + 9 bytes, ECO SET — body ``07`` + 6 bytes. Bit 0
-  of the first byte is on/off (and bit 3 is Super Silent for ``0x05``, cleared
-  explicitly when selecting Silent Level 1); the rest is the device's timer
-  schedule, copied from a fresh query of the same body type so the owner's
-  schedule is preserved.
+* silence SET — body ``05`` + 9 bytes, ECO SET — body ``07`` + 6 bytes. For
+  ``0x05`` SET, bit 0 is on/off, bit 1 is Super Silent (``0x03`` = Level 2,
+  matching ``midea-local`` ``C3SilentLevel.SUPER_SILENT``), and bits 2–3 are
+  timer 1 / timer 2 enable (translated from QUERY bits 1–2); the remaining
+  bytes are the device's timer schedule, copied from a fresh query of the same
+  body type so the owner's schedule is preserved. For ``0x07`` ECO SET, bit 0
+  is on/off.
 
 Every basic SET is built from a fresh status, so only the requested field
 changes.
@@ -74,11 +79,19 @@ FEATURE_BODY_TYPES: dict[str, int] = {
 _FEATURE_SET_LEN: dict[int, int] = {BODY_SILENCE: 9, BODY_ECO: 6}
 _FEATURE_QUERY_MIN_LEN: dict[int, int] = {BODY_SILENCE: 9, BODY_ECO: 5}
 
-# Status byte [4] (midea-local ``C3DeviceMode``). Auto (1) is not decoded.
+# Status byte [4] (T_0000_C3_171H120F.lua / midea-local ``C3DeviceMode``).
+C3_MODE_AUTO = 1
 C3_MODE_COOL = 2
 C3_MODE_HEAT = 3
 
+# body[22] (tank_actual_temp): signed int8 °C with 0xFF as sensor fault sentinel
+# (T_0000_C3_171H120F_2023062601.lua L273, L2217, L3602).
+C3_TANK_TEMP_FAULT = 0xFF
+
 BASIC_MIN_LEN = 24  # body type byte + 23 data bytes up to the error code
+# Optional flags byte after the error code. Every captured frame (25 and 27
+# bytes) has it; a 24-byte frame does not, and the flags stay unknown (None).
+BASIC_FLAGS_INDEX = 24
 
 
 @dataclass(frozen=True)
@@ -118,8 +131,15 @@ class C3BasicStatus:
     room_min: float
     dhw_max: int
     dhw_min: int
-    dhw_tank_temp: int
+    dhw_tank_temp: int | None
     error_code: int
+    # body[24] flags (midea-local ``tbh_control`` / ``HMIEnergyAnaSetEN`` /
+    # ``SysEnergyAnaEN``). Candidate meaning from midea-local, not confirmed on
+    # Dollin hardware: raw diagnostic fields only. None when the frame has no
+    # body[24].
+    tbh_control: bool | None = None
+    hmi_energy_analysis: bool | None = None
+    sys_energy_analysis: bool | None = None
 
     @property
     def is_cooling_mode(self) -> bool:
@@ -140,13 +160,21 @@ class C3BasicStatus:
         return float(self.zone2_heat_min), float(self.zone2_heat_max)
 
 
+def _decode_signed_tank_temp(raw: int) -> int | None:
+    """Decode signed int8 tank_actual_temp (0xFF = sensor fault -> None)."""
+    if raw == C3_TANK_TEMP_FAULT:
+        return None
+    return raw - 256 if raw > 127 else raw
+
+
 def decode_c3_basic(body: bytes | bytearray) -> C3BasicStatus | None:
     """Decode a C3 basic status body, or None if it is not one."""
     if len(body) < BASIC_MIN_LEN or body[0] != BODY_BASIC:
         return None
-    if body[4] not in (C3_MODE_COOL, C3_MODE_HEAT):
+    if body[4] not in (C3_MODE_AUTO, C3_MODE_COOL, C3_MODE_HEAT):
         return None
     b1, b2, b3 = body[1], body[2], body[3]
+    flags = body[BASIC_FLAGS_INDEX] if len(body) > BASIC_FLAGS_INDEX else None
     return C3BasicStatus(
         zone1_power=bool(b1 & 0x01),
         zone2_power=bool(b1 & 0x02),
@@ -181,8 +209,11 @@ def decode_c3_basic(body: bytes | bytearray) -> C3BasicStatus | None:
         room_min=body[19] / 2,
         dhw_max=body[20],
         dhw_min=body[21],
-        dhw_tank_temp=body[22],
+        dhw_tank_temp=_decode_signed_tank_temp(body[22]),
         error_code=body[23],
+        tbh_control=None if flags is None else bool(flags & 0x80),
+        hmi_energy_analysis=None if flags is None else bool(flags & 0x40),
+        sys_energy_analysis=None if flags is None else bool(flags & 0x20),
     )
 
 
@@ -337,6 +368,34 @@ def build_basic_set(status: C3BasicStatus) -> str:
     return build_c3_frame(MSG_SET, body)
 
 
+def _encode_silence_set_flags(
+    query_flags: int, on: bool, silent_level: int | None
+) -> int:
+    """Translate 0x05 QUERY flags byte to 0x05 SET flags byte (#139).
+
+    Midea C3 uses different bit positions in 0x05 QUERY replies vs 0x05 SET
+    commands (confirmed against ``midea-local`` ``C3SilentLevel`` /
+    ``C3SilenceBody`` and Airwell Wellea Split live tests on #139):
+
+      QUERY (0x05 reply):  bit 0 = ON, bit 1 = timer1, bit 2 = timer2, bit 3 = Super Silent
+      SET   (0x05 write):  bit 0 = ON, bit 1 = Super Silent (0x03), bit 2 = timer1, bit 3 = timer2
+    """
+    upper = query_flags & 0xF0
+    timer1 = 0x04 if (query_flags & 0x02) else 0
+    timer2 = 0x08 if (query_flags & 0x04) else 0
+    query_super = bool(query_flags & 0x08)
+
+    if silent_level is None:
+        mode_bits = (0x03 if query_super else 0x01) if on else 0x00
+    elif silent_level == 0:
+        mode_bits = 0x00
+    elif silent_level == 1:
+        mode_bits = 0x01
+    else:
+        mode_bits = 0x03
+    return upper | mode_bits | timer1 | timer2
+
+
 def build_feature_set(
     query_body: bytes | bytearray,
     on: bool,
@@ -349,11 +408,13 @@ def build_feature_set(
     midea-local, which zeroes them) so the owner's schedules survive. A reply
     too short to carry the whole schedule is rejected rather than zero-filled.
 
-    When ``silent_level`` is provided for Silence (``0x05``):
-      - ``0`` (Off): clears bit 0 (preserving bit 3 and timer schedule bytes).
-      - ``1`` (Level 1): sets bit 0 and explicitly clears bit 3 (Super Silent)
-        so selecting Level 1 after Super Silent does not stay stuck (#139 C8).
-      - ``2`` (Level 2 / Super Silent): sets bit 0 and bit 3.
+    For Silence (``0x05``), the flags byte is translated from QUERY bit layout
+    (bit 1 = timer1, bit 2 = timer2, bit 3 = Super Silent) to SET bit layout
+    (bit 1 = Super Silent, bit 2 = timer1, bit 3 = timer2; matching
+    ``midea-local`` ``C3SilentLevel.SUPER_SILENT = 0x03``):
+      - ``0`` (Off): ``0x00`` + preserved timer enable bits & schedule bytes.
+      - ``1`` (Level 1): ``0x01`` + preserved timer enable bits & schedule bytes.
+      - ``2`` (Level 2 / Super Silent): ``0x03`` + preserved timer enable bits & schedule bytes.
     """
     if not query_body or query_body[0] not in _FEATURE_SET_LEN:
         raise ValueError("not a silence/ECO query body")
@@ -375,14 +436,10 @@ def build_feature_set(
         )
     size = _FEATURE_SET_LEN[body_type]
     payload = (payload + bytearray(size))[:size]
-    if silent_level is None:
-        payload[0] = (payload[0] & ~0x01) | (0x01 if on else 0)
-    elif silent_level == 0:
-        payload[0] = payload[0] & ~0x01
-    elif silent_level == 1:
-        payload[0] = (payload[0] & ~0x09) | 0x01
+    if body_type == BODY_SILENCE:
+        payload[0] = _encode_silence_set_flags(payload[0], on, silent_level)
     else:
-        payload[0] = (payload[0] & ~0x09) | 0x09
+        payload[0] = (payload[0] & ~0x01) | (0x01 if on else 0)
     return build_c3_frame(MSG_SET, bytes([body_type]) + bytes(payload))
 
 
@@ -391,6 +448,7 @@ __all__ = [
     "BODY_ECO",
     "BODY_SILENCE",
     "C3BasicStatus",
+    "C3_MODE_AUTO",
     "C3_MODE_COOL",
     "C3_MODE_HEAT",
     "FEATURE_BODY_TYPES",

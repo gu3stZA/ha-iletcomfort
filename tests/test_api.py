@@ -27,7 +27,7 @@ from custom_components.iletcomfort.commands import (
     SetZoneRunModeCommand,
     SetZoneTargetCommand,
 )
-from custom_components.iletcomfort.model_profiles import decode_kjrh120l_status
+from custom_components.iletcomfort.protocols.kjrh120l import decode_kjrh120l_status
 from custom_components.iletcomfort.protocols import (
     WriteContext,
     WriteRefused,
@@ -246,12 +246,7 @@ def test_query_sensors_scales_odu_current_to_amps():
 
 
 def test_query_status_marks_compressor_running_from_frequency():
-    """Compressor Running must follow a non-zero frequency even if the flag is 0.
-
-    In the real MSC-70D2N8-A frame (issue #11) the status-flag byte is 0x00, so
-    the old bit-0 check reported "not running", but the compressor frequency is
-    51 Hz and the unit is clearly running.
-    """
+    """Real 51-byte MSC-70D2N8-A frame (issue #11) decodes body[16] compSta and 51 Hz."""
     client = _make_client()
     with patch.object(
         client, "send_hex_command",
@@ -260,8 +255,10 @@ def test_query_status_marks_compressor_running_from_frequency():
         status = client.query_status("APPL1")
 
     assert status.comp_frq == 51
-    assert status.status_flags_raw == 0
+    assert status.status_flags_raw == 0x80
     assert status.comp_running is True
+    assert status.fan_speed_rpm == 450
+    assert status.comp_run_minutes == 0
 
 
 KJRH120L_SN8 = "17100003"
@@ -531,6 +528,78 @@ def test_v1_request_includes_access_token_header_when_requested():
     assert "accessToken" not in captured["headers"]
 
 
+# Pinned from DollinCloudClient._v1_request before build_v1_headers existed
+# (origin/main 06ce319), with the clock and random values frozen as in
+# _freeze_v1_clock. A change inside build_v1_headers must fail this test.
+_FROZEN_V1_COMMON = [
+    ("random", "202311142213204242"),
+    ("src", "20"),
+    ("appid", "8010"),
+    ("language", "en_US"),
+    ("clienttype", "2"),
+    ("appvnum", "1.6.4"),
+    ("stamp", "20231114221320"),
+    ("deviceid", "2C24D7A681F6214A512153AA970B5A0C"),
+]
+_FROZEN_V1_REQID = ("reqid", "235cd2d91011fd5517819929a8d5da6c")
+_FROZEN_APP_SIGN = "2516ed39fea0a52128bc78b7c1187d0f9384e13a13f6744f2b26ba9d2a1f0549"
+_FROZEN_IOT_SIGN = "e8f80fd15ed2a48df902b3d8ed7b0615aed3fa5180a4a12679622edb5beb1278"
+
+
+def _freeze_v1_clock(monkeypatch) -> None:
+    import time as real_time
+    import types
+
+    from custom_components.iletcomfort import cloud
+
+    frozen = 1_700_000_000.5
+    monkeypatch.setattr(cloud, "time", types.SimpleNamespace(
+        time=lambda: frozen,
+        localtime=lambda t=None: real_time.gmtime(frozen if t is None else t),
+        strftime=lambda fmt, t=None: real_time.strftime(
+            fmt, real_time.gmtime(frozen) if t is None else t,
+        ),
+    ))
+    monkeypatch.setattr(cloud, "random_module", types.SimpleNamespace(
+        randint=lambda _a, _b: 4242, random=lambda: 0.25,
+    ))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_tail"),
+    [
+        ({"use_iot_key": False}, [("sign", _FROZEN_APP_SIGN), _FROZEN_V1_REQID]),
+        ({"use_iot_key": True}, [("sign", _FROZEN_IOT_SIGN), _FROZEN_V1_REQID]),
+        (
+            {"use_iot_key": True, "include_access_token": True},
+            [("sign", _FROZEN_IOT_SIGN), _FROZEN_V1_REQID, ("accessToken", "TOKENVALUE")],
+        ),
+    ],
+)
+def test_v1_request_headers_are_pinned_with_a_frozen_clock(
+    monkeypatch, kwargs, expected_tail,
+) -> None:
+    _freeze_v1_clock(monkeypatch)
+    client = _make_client()
+    client.access_token = "TOKENVALUE"
+    captured: dict = {}
+
+    class _Resp:
+        def raise_for_status(self): ...
+        def json(self): return {"code": 0, "data": {}}
+
+    def fake_post(url, data=None, headers=None, timeout=None):
+        captured["headers"] = headers
+        captured["data"] = data
+        return _Resp()
+
+    with patch.object(client._session, "post", side_effect=fake_post):
+        client._v1_request("/x", {"a": 1}, **kwargs)
+
+    assert captured["data"] == '{"a":1}'
+    assert list(captured["headers"].items()) == _FROZEN_V1_COMMON + expected_tail
+
+
 # --- KJRH-120L Zone 1 writes ------------------------------------------------
 # Command strings pinned from the iOS app capture (2026-11-12, 2026-11-14).
 
@@ -544,8 +613,8 @@ def _kjrh_ctx(setpoint: int) -> WriteContext:
 @pytest.mark.parametrize(
     ("command", "ctx", "expected"),
     [
-        (SetZoneTargetCommand(zone=1, temperature=51), None, "00040133ff"),
-        (SetZoneTargetCommand(zone=1, temperature=63), None, "0004013fff"),
+        (SetZoneTargetCommand(zone=1, temperature=51), _kjrh_ctx(50), "00040133ff"),
+        (SetZoneTargetCommand(zone=1, temperature=63), _kjrh_ctx(50), "0004013fff"),
         (SetZoneRunModeCommand(zone=1, mode="cool"), _kjrh_ctx(25), "00030102ff00040119ff"),
         (SetZoneRunModeCommand(zone=1, mode="heat"), _kjrh_ctx(50), "00030103ff00040132ff"),
         (SetZonePowerCommand(zone=1, on=True), None, "00000101ff"),
@@ -578,7 +647,7 @@ def test_kjrh120l_refuses_invalid_zone1_requests_without_sending(command, ctx):
     mock_send.assert_not_called()
 
 
-@pytest.mark.parametrize("sn8", [None, "171000AU", "17100007", "UNKNOWN8"])
+@pytest.mark.parametrize("sn8", [None, "171000AU", "UNKNOWN8"])
 @pytest.mark.parametrize(
     "command",
     [
@@ -596,7 +665,7 @@ def test_non_kjrh_refuses_zone1_writes_without_sending(sn8, command):
     mock_send.assert_not_called()
 
 
-@pytest.mark.parametrize("sn8", [None, "171H120F", "171000AU", "17100007", "UNKNOWN8"])
+@pytest.mark.parametrize("sn8", [None, "171H120F", "171000AU", "UNKNOWN8"])
 def test_non_kjrh_refuses_run_mode_without_sending(sn8):
     client = _make_client()
     with patch.object(client, "send_hex_command") as mock_send:
