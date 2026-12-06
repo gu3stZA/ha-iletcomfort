@@ -21,13 +21,11 @@ from custom_components.iletcomfort.coordinator import (
     ILetComfortCoordinator,
 )
 from custom_components.iletcomfort.diagnostics import async_get_config_entry_diagnostics
-
+from tests.snapshot_helpers import make_state
 from tests.test_local import (
     LOCAL_OPTIONS,
     _entry,
 )
-from tests.snapshot_helpers import make_state
-
 
 # --- stale streams --------------------------------------------------------------
 
@@ -146,7 +144,7 @@ async def test_retained_atw_subtype_is_reused_only_within_the_grace_period(hass:
 
     class _Client:
         def __getattr__(self, _name):
-            def fetcher(_code):
+            def fetcher(*_args):
                 calls["n"] += 1
                 if calls["n"] == 1:
                     return good

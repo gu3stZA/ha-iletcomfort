@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any, cast
 
+import aiohttp
 import requests
 import voluptuous as vol
-
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlow,
 )
-from homeassistant.core import callback
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.core import callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
@@ -27,11 +29,10 @@ from homeassistant.helpers.selector import (
 
 from . import const, energy_sync
 from .api import ApiError, AuthError, ILetComfortClient
-from .session import DollinSessionManager, MemoryTokenStore
 from .const import (
     CONF_APPLIANCE_CODE,
-    CONF_CONNECTION_MODE,
     CONF_C3_BASIC_CONTROL,
+    CONF_CONNECTION_MODE,
     CONF_ENABLE_MQTT_PUSH,
     CONF_ENERGY_HISTORY,
     CONF_HA_PRIMARY_PUSH,
@@ -42,15 +43,15 @@ from .const import (
     CONF_REGION,
     CONNECTION_MODE_CLOUD,
     CONNECTION_MODE_LOCAL,
-    DEFAULT_CONNECTION_MODE,
     DEFAULT_C3_BASIC_CONTROL,
+    DEFAULT_CONNECTION_MODE,
     DEFAULT_ENABLE_MQTT_PUSH,
     DEFAULT_ENERGY_HISTORY,
     DEFAULT_HA_PRIMARY_PUSH,
-    LOCAL_PORT,
     DEFAULT_OPERATION_MODE,
     DEFAULT_REGION,
     DOMAIN,
+    LOCAL_PORT,
     OPERATION_MODE_HA_PRIMARY,
     OPERATION_MODE_PHONE_APP,
     REGION_EU,
@@ -59,6 +60,7 @@ from .const import (
 )
 from .local import async_validate_local
 from .protocols import get_adapter
+from .session import DollinSessionManager, MemoryTokenStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -86,6 +88,41 @@ def _appliance_label(appliance: dict[str, Any]) -> str:
     return "Unknown device"
 
 
+def _effective_operation_mode(options: Mapping[str, Any]) -> str:
+    """Return the active operation mode, accounting for legacy enable_mqtt_push."""
+    current = options.get(CONF_OPERATION_MODE)
+    if isinstance(current, str):
+        return current
+    return (
+        OPERATION_MODE_PHONE_APP
+        if options.get(CONF_ENABLE_MQTT_PUSH, DEFAULT_ENABLE_MQTT_PUSH)
+        else DEFAULT_OPERATION_MODE
+    )
+
+
+def _region_selector() -> SelectSelector:
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=[REGION_US, REGION_EU],
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key="region",
+        )
+    )
+
+
+def _operation_mode_selector() -> SelectSelector:
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=[
+                OPERATION_MODE_HA_PRIMARY,
+                OPERATION_MODE_PHONE_APP,
+            ],
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key="operation_mode",
+        )
+    )
+
+
 class ILetComfortConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for iLetComfort."""
 
@@ -103,34 +140,33 @@ class ILetComfortConfigFlow(ConfigFlow, domain=DOMAIN):
         self._region: str | None = None
         self._appliances: list[dict[str, Any]] = []
 
-    async def async_step_user(
-        self, user_input: dict[str, Any] | None = None,
-    ) -> ConfigFlowResult:
-        """Handle the credentials + region step."""
+    async def _async_validate_credentials(
+        self, email: str, password: str, region: str
+    ) -> tuple[list[dict[str, Any]] | None, dict[str, str]]:
+        """Authenticate against the Dollin cloud and list linked appliances."""
         errors: dict[str, str] = {}
-
-        if user_input is not None:
-            email = user_input[CONF_EMAIL]
-            password = user_input[CONF_PASSWORD]
-            region = user_input[CONF_REGION]
-            api_base = REGION_URLS.get(region, REGION_URLS[DEFAULT_REGION])
-
-            client = ILetComfortClient(api_base=api_base)
-            session = DollinSessionManager(
-                client,
-                email=email,
-                password=password,
-                token_store=MemoryTokenStore(),
-                run_blocking=self.hass.async_add_executor_job,
-            )
-            appliances: list[dict[str, Any]] | None = None
-
+        api_base = REGION_URLS.get(region, REGION_URLS[DEFAULT_REGION])
+        websession = async_get_clientsession(self.hass)
+        client = ILetComfortClient(api_base=api_base, websession=websession)
+        session = DollinSessionManager(
+            client,
+            email=email,
+            password=password,
+            token_store=MemoryTokenStore(),
+            run_blocking=self.hass.async_add_executor_job,
+        )
+        appliances: list[dict[str, Any]] | None = None
+        try:
             try:
                 await session.async_login()
             except AuthError as err:
                 _LOGGER.warning("Auth error during login: %s", err)
                 errors["base"] = "invalid_auth"
-            except requests.exceptions.RequestException as err:
+            except (
+                aiohttp.ClientError,
+                TimeoutError,
+                requests.exceptions.RequestException,
+            ) as err:
                 _LOGGER.warning("Network error during login: %s", err)
                 errors["base"] = "cannot_connect"
             except ApiError as err:
@@ -143,7 +179,11 @@ class ILetComfortConfigFlow(ConfigFlow, domain=DOMAIN):
             if not errors:
                 try:
                     appliances = await session.async_discover_appliances()
-                except requests.exceptions.RequestException as err:
+                except (
+                    aiohttp.ClientError,
+                    TimeoutError,
+                    requests.exceptions.RequestException,
+                ) as err:
                     _LOGGER.warning("Network error during device discovery: %s", err)
                     errors["base"] = "cannot_connect"
                 except ApiError as err:
@@ -152,6 +192,24 @@ class ILetComfortConfigFlow(ConfigFlow, domain=DOMAIN):
                 except Exception:
                     _LOGGER.exception("Unexpected error during device discovery")
                     errors["base"] = "unknown"
+        finally:
+            await self.hass.async_add_executor_job(client.close)
+
+        return appliances, errors
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Handle the credentials + region step."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            email = user_input[CONF_EMAIL]
+            password = user_input[CONF_PASSWORD]
+            region = user_input[CONF_REGION]
+            appliances, errors = await self._async_validate_credentials(
+                email, password, region
+            )
 
             if not errors:
                 if not appliances:
@@ -164,10 +222,131 @@ class ILetComfortConfigFlow(ConfigFlow, domain=DOMAIN):
                     return await self.async_step_device()
 
         # HA 2026.10+ types data_schema as probatio.Schema, while this
-        # integration supports HA 2024.1+ where voluptuous.Schema is required.
+        # integration supports HA 2025.11+ where voluptuous.Schema is required.
         return self.async_show_form(
             step_id="user",
             data_schema=cast(Any, STEP_USER_DATA_SCHEMA),
+            errors=errors,
+        )
+
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any],
+    ) -> ConfigFlowResult:
+        """Handle re-authentication when the cloud rejects stored credentials."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Confirm updated credentials for an existing config entry."""
+        entry = self._get_reauth_entry()
+        appliance_code = str(entry.data.get(CONF_APPLIANCE_CODE, ""))
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            email = str(user_input[CONF_EMAIL])
+            password = str(user_input[CONF_PASSWORD])
+            region = str(user_input[CONF_REGION])
+            appliances, errors = await self._async_validate_credentials(
+                email, password, region
+            )
+            if not errors:
+                if not appliances or not any(
+                    str(a.get("applianceCode", "")) == appliance_code
+                    for a in appliances
+                ):
+                    errors["base"] = "device_not_found"
+                else:
+                    await self.async_set_unique_id(
+                        f"{email.lower()}:{appliance_code}"
+                    )
+                    self._abort_if_unique_id_mismatch()
+                    return self.async_update_reload_and_abort(
+                        entry,
+                        data_updates={
+                            CONF_EMAIL: email,
+                            CONF_PASSWORD: password,
+                            CONF_REGION: region,
+                        },
+                    )
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_EMAIL, default=entry.data.get(CONF_EMAIL, "")
+                ): str,
+                vol.Required(CONF_PASSWORD): str,
+                vol.Required(
+                    CONF_REGION,
+                    default=entry.data.get(CONF_REGION, DEFAULT_REGION),
+                ): _region_selector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=cast(Any, schema),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Allow updating credentials, region, and operation mode without deleting the entry."""
+        entry = self._get_reconfigure_entry()
+        appliance_code = str(entry.data.get(CONF_APPLIANCE_CODE, ""))
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            email = str(user_input[CONF_EMAIL])
+            password = str(user_input[CONF_PASSWORD])
+            region = str(user_input[CONF_REGION])
+            operation_mode = str(user_input[CONF_OPERATION_MODE])
+            appliances, errors = await self._async_validate_credentials(
+                email, password, region
+            )
+            if not errors:
+                if not appliances or not any(
+                    str(a.get("applianceCode", "")) == appliance_code
+                    for a in appliances
+                ):
+                    errors["base"] = "device_not_found"
+                else:
+                    await self.async_set_unique_id(
+                        f"{email.lower()}:{appliance_code}"
+                    )
+                    self._abort_if_unique_id_mismatch()
+                    return self.async_update_reload_and_abort(
+                        entry,
+                        data_updates={
+                            CONF_EMAIL: email,
+                            CONF_PASSWORD: password,
+                            CONF_REGION: region,
+                        },
+                        options={
+                            **entry.options,
+                            CONF_OPERATION_MODE: operation_mode,
+                        },
+                    )
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_EMAIL, default=entry.data.get(CONF_EMAIL, "")
+                ): str,
+                vol.Required(CONF_PASSWORD): str,
+                vol.Required(
+                    CONF_REGION,
+                    default=entry.data.get(CONF_REGION, DEFAULT_REGION),
+                ): _region_selector(),
+                vol.Required(
+                    CONF_OPERATION_MODE,
+                    default=_effective_operation_mode(entry.options),
+                ): _operation_mode_selector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=cast(Any, schema),
             errors=errors,
         )
 
@@ -302,30 +481,13 @@ class ILetComfortOptionsFlow(OptionsFlow):
 
     def _schema(self, user_input: dict[str, Any] | None) -> vol.Schema:
         options = {**self.config_entry.options, **(user_input or {})}
-        current = options.get(CONF_OPERATION_MODE)
-        if current is None:
-            current = (
-                OPERATION_MODE_PHONE_APP
-                if options.get(
-                    CONF_ENABLE_MQTT_PUSH, DEFAULT_ENABLE_MQTT_PUSH
-                )
-                else DEFAULT_OPERATION_MODE
-            )
+        current = _effective_operation_mode(options)
         connection = options.get(CONF_CONNECTION_MODE, DEFAULT_CONNECTION_MODE)
         secret = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
         fields: dict[Any, Any] = {
             vol.Required(
                 CONF_OPERATION_MODE, default=current,
-            ): SelectSelector(
-                SelectSelectorConfig(
-                    options=[
-                        OPERATION_MODE_HA_PRIMARY,
-                        OPERATION_MODE_PHONE_APP,
-                    ],
-                    mode=SelectSelectorMode.DROPDOWN,
-                    translation_key="operation_mode",
-                )
-            ),
+            ): _operation_mode_selector(),
             vol.Required(
                 CONF_CONNECTION_MODE, default=connection,
             ): SelectSelector(
@@ -380,8 +542,8 @@ class ILetComfortOptionsFlow(OptionsFlow):
     def _offers_energy_history(self) -> bool:
         """Offer the energy-history import only where it can run (#278).
 
-        The account region must have energy hosts, and the vendor label time
-        rule must be known (it is not yet, #281).
+        The account region must have energy hosts and a configured vendor label
+        time rule (#281).
         """
         region = self.config_entry.data.get(CONF_REGION, DEFAULT_REGION)
         return energy_sync.energy_history_available(region)

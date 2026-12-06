@@ -24,8 +24,8 @@ Pure: no I/O and no Home Assistant import.
 
 from __future__ import annotations
 
-from datetime import datetime
 import logging
+from datetime import datetime
 from typing import Protocol
 
 from ..api import ITSStatus
@@ -57,6 +57,9 @@ class PushEnergyRules(Protocol):
         ``merged`` the ledger's merged frame. Returns the guarded frame and
         each ignored counter.
         """
+
+    def flags_contradict_status(self, merged: bytes, status: ITSStatus) -> bool:
+        """Return True when ``merged`` operating flags contradict fresh ``status`` (#385)."""
 
 
 class EnergyLedger:

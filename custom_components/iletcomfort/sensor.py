@@ -42,6 +42,8 @@ from .entity import CapabilityGatedEntity, async_add_supported, build_device_inf
 from .error_codes import ERROR_CODES
 from .protocols import EntityCapabilities, EntitySupport, HeatPumpState
 
+PARALLEL_UPDATES = 0
+
 
 @dataclass(frozen=True, kw_only=True)
 class ILetComfortSensorDescription(SensorEntityDescription):
@@ -61,7 +63,7 @@ def _status_source_attributes(state: HeatPumpState) -> dict[str, str] | None:
 SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ILetComfortSensorDescription(
         key="water_inlet",
-        name="Water Inlet Temperature",
+        translation_key="water_inlet",
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -69,7 +71,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="water_outlet",
-        name="Water Outlet Temperature",
+        translation_key="water_outlet",
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -77,7 +79,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="dhw_tank",
-        name="DHW Tank Temperature",
+        translation_key="dhw_tank",
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -85,7 +87,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="outdoor_ambient",
-        name="Outdoor Ambient Temperature",
+        translation_key="outdoor_ambient",
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -93,7 +95,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="condenser",
-        name="Condenser Temperature",
+        translation_key="condenser",
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -101,7 +103,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="evaporator",
-        name="Evaporator Temperature",
+        translation_key="evaporator",
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -109,7 +111,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="refrigerant",
-        name="Refrigerant Temperature",
+        translation_key="refrigerant",
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -117,7 +119,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="plate_hx",
-        name="Plate Heat Exchanger Temperature",
+        translation_key="plate_hx",
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -125,7 +127,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="compressor_freq",
-        name="Compressor Frequency",
+        translation_key="compressor_freq",
         native_unit_of_measurement=UnitOfFrequency.HERTZ,
         device_class=SensorDeviceClass.FREQUENCY,
         state_class=SensorStateClass.MEASUREMENT,
@@ -133,7 +135,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="total_energy",
-        name="Total Energy",
+        translation_key="total_energy",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
@@ -141,7 +143,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="comp_run_hours",
-        name="Compressor Run Hours",
+        translation_key="comp_run_hours",
         native_unit_of_measurement=UnitOfTime.HOURS,
         device_class=SensorDeviceClass.DURATION,
         state_class=SensorStateClass.TOTAL_INCREASING,
@@ -149,27 +151,32 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="pressure_high",
-        name="High Pressure",
+        translation_key="pressure_high",
         icon="mdi:gauge-full",
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda state: state.high_pressure,
     ),
     ILetComfortSensorDescription(
         key="pressure_low",
-        name="Low Pressure",
+        translation_key="pressure_low",
         icon="mdi:gauge-low",
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda state: state.low_pressure,
     ),
     ILetComfortSensorDescription(
         key="error_code",
-        name="Error Code",
+        translation_key="error_code",
         icon="mdi:alert-circle-outline",
         value_fn=lambda state: state.error_code,
+        attributes_fn=lambda state: (
+            ERROR_CODES.get(state.error_code, {}).copy()
+            if state.error_code is not None
+            else {}
+        ),
     ),
     ILetComfortSensorDescription(
         key="odu_voltage",
-        name="ODU Voltage",
+        translation_key="odu_voltage",
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         device_class=SensorDeviceClass.VOLTAGE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -180,7 +187,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     # (issue #11): raw 1024 -> 4.0 A. See decode_its_sensors() in api.py.
     ILetComfortSensorDescription(
         key="odu_current",
-        name="ODU Current",
+        translation_key="odu_current",
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         device_class=SensorDeviceClass.CURRENT,
         state_class=SensorStateClass.MEASUREMENT,
@@ -192,7 +199,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     # Disabled by default so other models do not gain noisy zero entities (#169).
     ILetComfortSensorDescription(
         key="water_flow",
-        name="Water Flow",
+        translation_key="water_flow",
         native_unit_of_measurement=UnitOfVolumeFlowRate.CUBIC_METERS_PER_HOUR,
         device_class=SensorDeviceClass.VOLUME_FLOW_RATE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -202,7 +209,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="dc_voltage",
-        name="DC Bus Voltage",
+        translation_key="dc_voltage",
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         device_class=SensorDeviceClass.VOLTAGE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -212,7 +219,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="dc_current",
-        name="DC Current",
+        translation_key="dc_current",
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         device_class=SensorDeviceClass.CURRENT,
         state_class=SensorStateClass.MEASUREMENT,
@@ -222,7 +229,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="exv_steps",
-        name="Expansion Valve Opening",
+        translation_key="exv_steps",
         icon="mdi:valve",
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -233,7 +240,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     # Diagnostic and disabled by default, like the other extended values.
     ILetComfortSensorDescription(
         key="heat_pump_capacity",
-        name="Heat Pump Capacity",
+        translation_key="heat_pump_capacity",
         native_unit_of_measurement=UnitOfPower.KILO_WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
@@ -244,7 +251,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="instant_power",
-        name="Instantaneous Power",
+        translation_key="instant_power",
         native_unit_of_measurement=UnitOfPower.KILO_WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
@@ -255,7 +262,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="instant_renew_power",
-        name="Instantaneous Renewable Power",
+        translation_key="instant_renew_power",
         native_unit_of_measurement=UnitOfPower.KILO_WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
@@ -265,8 +272,19 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
         value_fn=lambda state: state.instant_renew_power_kw,
     ),
     ILetComfortSensorDescription(
+        key="instant_thermal_power",
+        translation_key="instant_thermal_power",
+        native_unit_of_measurement=UnitOfPower.KILO_WATT,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=2,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        value_fn=lambda state: state.instant_thermal_power_kw,
+    ),
+    ILetComfortSensorDescription(
         key="suction_temp",
-        name="Compressor Suction Temperature",
+        translation_key="suction_temp",
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -276,7 +294,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="buffer_tank_temp",
-        name="Buffer Tank Temperature",
+        translation_key="buffer_tank_temp",
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -286,7 +304,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="compressor_target_freq",
-        name="Compressor Target Frequency",
+        translation_key="compressor_target_freq",
         native_unit_of_measurement=UnitOfFrequency.HERTZ,
         device_class=SensorDeviceClass.FREQUENCY,
         state_class=SensorStateClass.MEASUREMENT,
@@ -298,7 +316,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     # #341): MEASUREMENT, not TOTAL_INCREASING.
     ILetComfortSensorDescription(
         key="comp_run_time",
-        name="Compressor Run Time",
+        translation_key="comp_run_time",
         native_unit_of_measurement=UnitOfTime.MINUTES,
         device_class=SensorDeviceClass.DURATION,
         state_class=SensorStateClass.MEASUREMENT,
@@ -308,7 +326,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="fan_speed",
-        name="Fan Speed",
+        translation_key="fan_speed",
         icon="mdi:fan",
         native_unit_of_measurement=REVOLUTIONS_PER_MINUTE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -318,7 +336,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="compressor_current",
-        name="Compressor Current",
+        translation_key="compressor_current",
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         device_class=SensorDeviceClass.CURRENT,
         state_class=SensorStateClass.MEASUREMENT,
@@ -328,7 +346,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ),
     ILetComfortSensorDescription(
         key="total_thermal_energy",
-        name="Total Thermal Energy",
+        translation_key="total_thermal_energy",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
@@ -343,7 +361,7 @@ SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
 DATA_AGE_SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ILetComfortSensorDescription(
         key="last_status_update",
-        name="Last Status Update",
+        translation_key="last_status_update",
         icon="mdi:clock-check-outline",
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -356,7 +374,7 @@ DATA_AGE_SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
 PUSH_DATA_AGE_SENSOR_DESCRIPTIONS: tuple[ILetComfortSensorDescription, ...] = (
     ILetComfortSensorDescription(
         key="last_energy_update",
-        name="Last Energy Update",
+        translation_key="last_energy_update",
         icon="mdi:clock-check-outline",
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -431,15 +449,12 @@ class ILetComfortSensor(CapabilityGatedEntity, SensorEntity):
     def extra_state_attributes(  # pyright: ignore[reportIncompatibleVariableOverride]
         self,
     ) -> dict[str, str] | None:
-        """Expose panel fault details without changing the numeric sensor state."""
+        """Expose description-provided attributes (e.g. panel fault details)."""
         attributes_fn = self.entity_description.attributes_fn
-        if attributes_fn is not None:
-            data = self.coordinator.data
-            return attributes_fn(data) if data is not None else None
-        if self.entity_description.key != "error_code":
+        if attributes_fn is None:
             return None
-        error_code = self.native_value
-        return ERROR_CODES.get(error_code, {}).copy()
+        data = self.coordinator.data
+        return attributes_fn(data) if data is not None else None
 
 
 class _EnergyHistorySensor(SensorEntity):
@@ -472,7 +487,10 @@ class ILetComfortEnergyHistoryStatusSensor(_EnergyHistorySensor):
 
     _key = "energy_history_status"
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = list(SYNC_STATES)
+
+    def __init__(self, coordinator: ILetComfortCoordinator, sync: EnergyHistorySync) -> None:
+        super().__init__(coordinator, sync)
+        self._attr_options = list(SYNC_STATES)
     # The backfill saves its progress once per day (up to MAX_BACKFILL_DAYS),
     # and each save updates the attributes. Keep them out of the history.
     _unrecorded_attributes = frozenset(

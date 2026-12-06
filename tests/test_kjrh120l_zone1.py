@@ -30,18 +30,18 @@ from custom_components.iletcomfort.const import (
     DOMAIN,
     REGION_US,
 )
-from custom_components.iletcomfort.protocols import get_adapter, run_write_plan, WriteContext
+from custom_components.iletcomfort.number import ILetComfortKjrh120lZone1Setpoint
+from custom_components.iletcomfort.protocols import WriteContext, get_adapter, run_write_plan
 from custom_components.iletcomfort.protocols.kjrh120l import decode_kjrh120l_status
 from custom_components.iletcomfort.protocols.profile import KJRH120L_SN8
-from custom_components.iletcomfort.number import ILetComfortKjrh120lZone1Setpoint
 from custom_components.iletcomfort.select import ILetComfortKjrh120lModeSelect
 from custom_components.iletcomfort.switch import (
     ILetComfortKjrh120lDhwPowerSwitch,
     ILetComfortKjrh120lZone1PowerSwitch,
 )
 from tests.kjrh120l_snapshots import KJRH120L_SNAPSHOT_A, KJRH120L_SNAPSHOT_B
-from tests.write_helpers import bind_write_path, sent_commands
 from tests.snapshot_helpers import make_state
+from tests.write_helpers import bind_write_path, sent_commands
 
 
 def _with(body: bytes, **index_values: int) -> bytes:
@@ -57,7 +57,6 @@ def _coordinator(body: bytes) -> MagicMock:
     coordinator.sn8 = KJRH120L_SN8
     coordinator.last_update_success = True
     coordinator.data = make_state(decode_kjrh120l_status(body), ITSSensors(), sn8=KJRH120L_SN8)
-    coordinator.c3_basic_controllable = None
     return bind_write_path(coordinator, kjrh120l_zone1_latched=True)
 
 
@@ -90,7 +89,7 @@ async def test_zone1_number_writes_field_04(value, expected):
 
     await entity.async_set_native_value(value)
 
-    assert sent_commands(entity.coordinator) == ["000401%02xff" % expected]
+    assert sent_commands(entity.coordinator) == [f"000401{expected:02x}ff"]
 
 
 @pytest.mark.parametrize("value", [34, 76, 50.5, float("nan")])
@@ -148,7 +147,7 @@ def test_zone1_number_keeps_previous_unique_id_and_name():
     entity = ILetComfortKjrh120lZone1Setpoint(_coordinator(KJRH120L_SNAPSHOT_A))
 
     assert entity.unique_id == "APPL1_kjrh120l_zone1_setpoint"
-    assert entity.name == "Zone 1 Target"
+    assert entity.translation_key == "kjrh120l_zone1_setpoint"
 
 
 # --- Mode select --------------------------------------------------------------
@@ -224,7 +223,7 @@ def test_mode_select_keeps_previous_unique_id_and_name():
     entity = ILetComfortKjrh120lModeSelect(_coordinator(KJRH120L_SNAPSHOT_A))
 
     assert entity.unique_id == "APPL1_kjrh120l_mode"
-    assert entity.name == "Mode"
+    assert entity.translation_key == "kjrh120l_mode"
 
 
 # --- Zone 1 power switch -------------------------------------------------------
@@ -252,7 +251,7 @@ def test_zone1_power_switch_keeps_previous_unique_id_and_name():
     entity = ILetComfortKjrh120lZone1PowerSwitch(_coordinator(KJRH120L_SNAPSHOT_A))
 
     assert entity.unique_id == "APPL1_kjrh120l_zone1_power"
-    assert entity.name == "Zone 1 Power"
+    assert entity.translation_key == "kjrh120l_zone1_power"
 
 
 # --- DHW power switch ---------------------------------------------------------
@@ -287,7 +286,7 @@ def test_dhw_power_switch_unique_id_and_name():
     entity = ILetComfortKjrh120lDhwPowerSwitch(_coordinator(KJRH120L_SNAPSHOT_A))
 
     assert entity.unique_id == "APPL1_kjrh120l_dhw_power"
-    assert entity.name == "DHW Power"
+    assert entity.translation_key == "kjrh120l_dhw_power"
 
 
 def test_client_kjrh120l_dhw_power_commands():

@@ -9,7 +9,7 @@ from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 
-from custom_components.iletcomfort.api import ITSSensors, decode_its_status
+from custom_components.iletcomfort.api import ApiError, ITSSensors, decode_its_status
 from custom_components.iletcomfort.const import (
     OPERATION_MODE_HA_PRIMARY,
     OPERATION_MODE_PHONE_APP,
@@ -20,6 +20,7 @@ from custom_components.iletcomfort.sensor import (
     PUSH_DATA_AGE_SENSOR_DESCRIPTIONS,
     ILetComfortSensor,
 )
+from tests.push_helpers import push_energy
 from tests.test_atw_push_faults_and_flags import (
     ENERGY_IDLE,
     SN8,
@@ -28,7 +29,6 @@ from tests.test_atw_push_faults_and_flags import (
     _decode,
 )
 from tests.test_push_operation_entities import _coordinator, setup_coordinator
-from tests.push_helpers import push_energy
 
 T_POLL = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 T_ENERGY = datetime(2026, 11, 30, 13, 5, 25, tzinfo=UTC)
@@ -185,7 +185,7 @@ async def test_coordinator_poll_passes_the_status_receive_time(
     assert state.last_status_source == "poll"
 
     coord.data = state
-    coord.client.query_status.side_effect = RuntimeError("cloud 502")
+    coord.client.query_status.side_effect = ApiError("cloud 502")
     with (
         patch("custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()),
         patch(

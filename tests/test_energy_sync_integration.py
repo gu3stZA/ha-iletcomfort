@@ -127,7 +127,7 @@ class _ServiceHarness:
             store=self.store, sleep=self.sleep, now=lambda: NOW,
         )
         # As after async_start, without its background run.
-        self.sync._started = started  # noqa: SLF001
+        self.sync._started = started
         self.host.energy_sync = self.sync
         hass.data.setdefault(DOMAIN, {})[self.entry.entry_id] = self.host
         energy_sync.async_setup_services(hass)
@@ -166,7 +166,7 @@ async def test_service_re_import_ahead_of_stored_rows_shifts_the_later_sums(hass
     assert h.store.adjusts  # later rows moved with async_adjust_statistics, not rewritten
     later = [s for s, _, _ in after if s.date() >= date(2026, 6, 12)]
     delta = after[-1][2] - before[max(before)]
-    assert all(dict((s, t) for s, _, t in after)[s] == before[s] + delta for s in later)
+    assert all({s: t for s, _, t in after}[s] == before[s] + delta for s in later)
 
 
 @pytest.mark.parametrize(
@@ -316,7 +316,9 @@ async def test_setup_starts_the_sync_and_unload_stops_it(
     entry.add_to_hass(hass)
     built: list[FakeEnergyClient] = []
 
-    def factory(session: Any, region: str, token_provider: Any) -> FakeEnergyClient:
+    def factory(
+        session: Any, region: str, token_provider: Any, **_kwargs: Any
+    ) -> FakeEnergyClient:
         assert session is None  # the energy client has its own requests session (note 4)
         assert token_provider() == "token-1"  # the coordinator's token (note 1)
         built.append(FakeEnergyClient(token_provider, start_date="2026-06-19"))
@@ -411,7 +413,9 @@ async def test_a_failed_platform_unload_keeps_the_sync_running(
     entry.add_to_hass(hass)
     built: list[FakeEnergyClient] = []
 
-    def factory(session: Any, region: str, token_provider: Any) -> FakeEnergyClient:
+    def factory(
+        session: Any, region: str, token_provider: Any, **_kwargs: Any
+    ) -> FakeEnergyClient:
         built.append(FakeEnergyClient(token_provider, start_date="2026-06-19"))
         return built[0]
 
@@ -449,7 +453,9 @@ async def test_unload_during_a_running_backfill(
         started.set()
         await never.wait()
 
-    def factory(session: Any, region: str, token_provider: Any) -> FakeEnergyClient:
+    def factory(
+        session: Any, region: str, token_provider: Any, **_kwargs: Any
+    ) -> FakeEnergyClient:
         built.append(FakeEnergyClient(token_provider, start_date="2026-01-01"))
         return built[0]
 

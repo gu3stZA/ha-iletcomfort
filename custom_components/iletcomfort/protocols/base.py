@@ -20,20 +20,11 @@ from .kjrh120l import (
     kjrh120l_zone1_range,
 )
 from .probes import CounterSource, OptionalProbe, OverlayContext, ProbeOutcome
-from .push_energy import PushEnergyRules
 from .profile import ModelProfile
+from .push_energy import PushEnergyRules
 from .read import ReadPlan
 from .views import ClimateView, EntityCapabilities, ViewContext, status_active_setpoint
 from .write import WriteContext, WritePlan
-
-
-def profile_climate_temp_bounds(
-    profile: ModelProfile, set_mode: int | None
-) -> tuple[float, float]:
-    """Return ``(min_temp, max_temp)`` for ``profile`` and SET ``set_mode``."""
-    from . import get_adapter
-
-    return get_adapter(profile).climate_temp_bounds(None, set_mode)
 
 
 @dataclass(frozen=True)
@@ -58,6 +49,9 @@ class HeatPumpState:
     status_received_at: datetime | None = None
     status_source: str | None = None  # "poll" or "push"
     energy_received_at: datetime | None = None
+    # Live kW readings from the vendor cloud ``getEnergyLatest`` endpoint (#412).
+    cloud_instant_power_kw: float | None = None
+    cloud_thermal_power_kw: float | None = None
 
     # -- data age -------------------------------------------------------------
 
@@ -203,10 +197,10 @@ class HeatPumpState:
 
     @property
     def instant_power_kw(self) -> float | None:
-        """Instantaneous electrical power in kW (ATW 0x10 body[83..84] / 100)."""
-        if not self._has_extended_telemetry:
-            return None
-        return self.status.instant_power_kw
+        """Instantaneous electrical power in kW (device 0x10 or cloud getEnergyLatest)."""
+        if self._has_extended_telemetry and self.status.instant_power_kw is not None:
+            return self.status.instant_power_kw
+        return self.cloud_instant_power_kw
 
     @property
     def instant_renew_power_kw(self) -> float | None:
@@ -214,6 +208,11 @@ class HeatPumpState:
         if not self._has_extended_telemetry:
             return None
         return self.status.instant_renew_power_kw
+
+    @property
+    def instant_thermal_power_kw(self) -> float | None:
+        """Instantaneous total thermal output power in kW (cloud getEnergyLatest, #412)."""
+        return self.cloud_thermal_power_kw
 
     @property
     def compressor_target_frequency(self) -> int | None:
@@ -598,6 +597,9 @@ class ProtocolAdapter(Protocol):
     # of each one after every poll (``counter_source_candidate``), also when
     # this poll did not ask for it. Empty when the dialect has no probes.
     probe_catalogue: tuple[OptionalProbe, ...]
+    # Fallback DHW target ``(min, max)`` in °C when the live frame carries no
+    # valid range, or None when the dialect has no DHW fallback range (#428).
+    dhw_default_target_range: tuple[float, float] | None
 
     def build_query(self, subtype: int) -> str:
         """Build the wire hex query command for ``subtype``."""

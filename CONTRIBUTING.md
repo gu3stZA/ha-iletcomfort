@@ -75,7 +75,7 @@ other tests do not start Home Assistant. Regenerate the diagnostics golden file
 To upgrade locked dev dependencies intentionally, run `uv lock --upgrade` and
 commit the updated `uv.lock`.
 
-CI runs the same suite on every PR via `.github/workflows/tests.yml`, plus `ruff`, `mypy`, `hassfest`, and `HACS` validation via `.github/workflows/validate.yml`. On a push to `main`, `.github/workflows/release-please.yml` runs both workflows first. release-please opens the release PR and creates a release only after they pass on that commit, and the HACS zip is built after the release.
+CI runs `ruff`, `mypy`, and `pytest` in a single job on every PR via `.github/workflows/tests.yml`, plus `hassfest` and `HACS` validation on non-release PRs via `.github/workflows/validate.yml`. On a push to `main`, `.github/workflows/release-please.yml` opens/updates the release PR immediately for normal merges, and gates release commits (`chore(main): release ...`) on `validate.yml` (`hassfest` + `HACS`) before creating the release and building the HACS zip.
 
 ## Changing UI text
 
@@ -90,6 +90,32 @@ cp custom_components/iletcomfort/strings.json custom_components/iletcomfort/tran
 `tests/test_translations.py` fails if the two files differ, or if the code uses an
 error, step, form field, selector option, abort reason, placeholder or Repair issue
 key that has no text.
+
+### Contributing community localizations
+
+Community translations live in `custom_components/iletcomfort/translations/<lang>.json`
+(using standard Home Assistant BCP-47 / ISO 639-1 codes such as `de.json`, `pl.json`,
+`fr.json`, `it.json`, `es.json`, `pt.json`, `nl.json`, `bg.json`).
+
+To add or update a language:
+
+1. Copy `custom_components/iletcomfort/translations/en.json` to `translations/<lang>.json`
+   (or edit the existing locale file).
+2. Translate the string values while keeping:
+   - all JSON keys unchanged,
+   - every `{placeholder}` (such as `{appliance_code}`, `{error}`, `{reason}`, `{mode}`, `{value}`, `{option}`, `{feature}`) exact and untranslated,
+   - technical identifiers (`iLetComfort`, `Dollin`, `MQTT`, `171H120F`, `KJRH-120L`, `0x10`, `coordinator.push`, `snapshot`, `pages`, `subtypes`, `energy_temp_profile`) recognizable,
+   - no `[%key:...%]` references (HA core tooling only).
+3. Partial translations are supported (Home Assistant falls back to `en.json` for omitted keys).
+4. Validate locally before opening a PR:
+
+```bash
+uv run pytest tests/test_translations.py
+```
+
+`tests/test_translations.py` automatically verifies every `translations/<lang>.json` file
+for valid JSON, non-empty strings, no stale/unknown keys, no `[%key:...%]` references, and
+exact `{placeholder}` parity with `en.json`.
 
 ## Mandatory Pre-PR Self-Review (Clean Context)
 

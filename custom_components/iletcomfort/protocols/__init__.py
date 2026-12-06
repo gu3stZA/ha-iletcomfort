@@ -15,15 +15,17 @@ from __future__ import annotations
 
 import dataclasses
 
+from .adapter import BaseProtocolAdapter
 from .aquapura import AquapuraAdapter
 from .atw import AtwAdapter
-from .base import HeatPumpState, ProtocolAdapter, profile_climate_temp_bounds
+from .base import HeatPumpState, ProtocolAdapter
+from .codecs import build_page_query, page_reply_matches
 from .kjr86t3 import Kjr86t3Adapter
 from .kjrh120l import Kjrh120lAdapter
 from .kjrh120l2 import Kjrh120l2Adapter
 from .probes import CounterSource, OptionalProbe, OverlayContext, ProbeOutcome
 from .profile import ModelProfile, appliance_sn8, resolve_profile, sn8_from_serial
-from .read import ReadPlan, run_read_plan
+from .read import ReadPlan, async_run_read_plan, run_read_plan
 from .snapshot import (
     build_snapshot,
     flatten_status,
@@ -47,6 +49,7 @@ from .write import (
     WriteContext,
     WritePlan,
     WriteRefused,
+    async_run_write_plan,
     run_write_plan,
 )
 
@@ -176,6 +179,7 @@ __all__ = [
     "ViewContext",
     "FreshRead",
     "AtwAdapter",
+    "BaseProtocolAdapter",
     "HeatPumpState",
     "Kjr86t3Adapter",
     "Kjrh120lAdapter",
@@ -186,11 +190,15 @@ __all__ = [
     "CounterSource",
     "ProtocolAdapter",
     "ReadPlan",
+    "async_run_read_plan",
+    "async_run_write_plan",
     "run_read_plan",
     "StandardAdapter",
     "appliance_sn8",
+    "build_page_query",
     "build_snapshot",
     "dialect_label",
+    "page_reply_matches",
     "sn8_from_serial",
     "flatten_status",
     "WriteContext",
@@ -202,7 +210,6 @@ __all__ = [
     "is_push_energy_frame",
     "merge_atw_energy_notify",
     "guard_retained_energy_counters",
-    "profile_climate_temp_bounds",
     "project_climate_view",
     "project_entity_capabilities",
     "project_zone2_climate_view",
