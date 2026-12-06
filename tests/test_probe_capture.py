@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import date
 import json
+from datetime import UTC, date
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -38,19 +38,26 @@ from custom_components.iletcomfort.probe_capture import (
 from custom_components.iletcomfort.protocols.kjrh120l2 import (
     KJRH120L2_PAGE_CONFIG,
     build_kjrh120l2_page_query,
-)
-from tests.test_kjrh120l2 import (
-    CONFIG as KJRH120L2_CONFIG,
-    ECHO as KJRH120L2_ECHO,
-    ENERGY as KJRH120L2_ENERGY,
-    PAGE_2010_HEATING,
-    TELEMETRY as KJRH120L2_TELEMETRY,
-)
-from custom_components.iletcomfort.protocols.kjrh120l2 import (
     decode_kjrh120l2_sensors,
     decode_kjrh120l2_status,
 )
-from custom_components.iletcomfort.protocols.profile import KJRH120L2_SN8
+from custom_components.iletcomfort.protocols.profile import KJRH120L2_SN8, ModelProfile
+from tests.probe_helpers import bind_optional_probes
+from tests.test_kjrh120l2 import (
+    CONFIG as KJRH120L2_CONFIG,
+)
+from tests.test_kjrh120l2 import (
+    ECHO as KJRH120L2_ECHO,
+)
+from tests.test_kjrh120l2 import (
+    ENERGY as KJRH120L2_ENERGY,
+)
+from tests.test_kjrh120l2 import (
+    PAGE_2010_HEATING,
+)
+from tests.test_kjrh120l2 import (
+    TELEMETRY as KJRH120L2_TELEMETRY,
+)
 
 PLANTED_SERIAL = "0000C3111171H120F001234567890001"
 
@@ -358,3 +365,145 @@ async def test_capture_probe_rejects_unloaded_entry(hass) -> None:
             {"config_entry_id": "nonexistent", "mode": PROBE_MODE_SNAPSHOT},
             blocking=True,
         )
+
+
+async def test_capture_probe_subtypes_uses_kjrh120l_dialect_query_and_preserves_power(
+    hass,
+) -> None:
+    """KJRH-120L subtypes probe sends ffff<ss><ss><ss>ff and keeps 0x10 bytes < 140 (#413)."""
+    from custom_components.iletcomfort.api import ITSSensors
+    from custom_components.iletcomfort.c3_frame import extract_c3_body, parse_hex_response
+    from custom_components.iletcomfort.protocols.kjrh120l import (
+        decode_kjrh120l_status,
+    )
+    from custom_components.iletcomfort.protocols.profile import KJRH120L_SN8
+
+    kjrh_status_body = bytearray(94)
+    kjrh_status_body[0] = 0x01
+    kjrh_status_body[1] = 0xFE
+    kjrh_status_body[8] = 0x01
+    kjrh_status_body[9] = 0x01
+    kjrh_status_body[11] = 0x03
+    kjrh_status_body[12] = 36
+    kjrh_status_body[57] = 210  # 14 °C
+
+    kjrh_0x10 = bytearray(247)
+    kjrh_0x10[0] = 0x10
+    kjrh_0x10[1] = 0xFE
+    kjrh_0x10[17] = 233  # tempTwout = 37 °C ((233 + 60) & 0xFF = 37)
+    kjrh_0x10[130:132] = bytes([0x00, 0xA9])  # instantPower0 = 1.69 kW
+    kjrh_0x10[132:134] = bytes([0x04, 0x0A])  # instantRenewPower0 = 10.34 kW
+    kjrh_0x10[140 : 140 + len(PLANTED_SERIAL)] = PLANTED_SERIAL.encode("ascii")
+
+    sent_commands: list[str] = []
+
+    with (
+        patch("custom_components.iletcomfort.coordinator.ILetComfortClient") as cls,
+        patch("custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()),
+    ):
+        client = cls.return_value
+        client.load_token.return_value = True
+        client.access_token = "tok-secret"
+        client.list_appliances.return_value = [
+            {"applianceCode": "APPL1", "sn8": KJRH120L_SN8, "sn": PLANTED_SERIAL}
+        ]
+        client.query_status.return_value = decode_kjrh120l_status(bytes(kjrh_status_body))
+        client.query_sensors.return_value = ITSSensors(raw_body=bytes([0x02, 0xFE] + [0] * 97))
+        bind_optional_probes(client, {0x05: ApiError("code=1214")})
+
+        def _reply_frame(body: bytes) -> str:
+            frame = bytes([0xAA, (len(body) + 10) & 0xFF, 0xC3, 0, 0, 0, 0, 0, 0, 0x03])
+            frame += body
+            return (frame + bytes([(~sum(frame[1:]) + 1) & 0xFF])).hex()
+
+        def fake_query(_code: str, cmd: str) -> str:
+            sent_commands.append(cmd)
+            if cmd == "ffff101010ff":
+                return _reply_frame(bytes(kjrh_0x10))
+            if cmd == "ffff010101ff":
+                return _reply_frame(bytes(kjrh_status_body))
+            raise ApiError("Command failed: System error (code=1214)")
+
+        client.query_hex_command.side_effect = fake_query
+        entry = await _setup_entry(hass)
+        sent_commands.clear()
+
+        resp = await hass.services.async_call(
+            DOMAIN,
+            SERVICE_CAPTURE_PROBE,
+            {"config_entry_id": entry.entry_id, "mode": PROBE_MODE_SUBTYPES},
+            blocking=True,
+            return_response=True,
+        )
+
+    assert sent_commands == [
+        "ffff010101ff",
+        "ffff020202ff",
+        "ffff050505ff",
+        "ffff070707ff",
+        "ffff0a0a0aff",
+        "ffff101010ff",
+    ]
+    assert resp["subtypes"]["0x01"]["outcome"] == "answered"
+    assert resp["subtypes"]["0x10"]["outcome"] == "answered"
+    assert resp["subtypes"]["0x10"]["body_len"] == 247
+
+    frame_hex = resp["subtypes"]["0x10"]["frame"]
+    assert PLANTED_SERIAL.encode("ascii").hex() not in frame_hex.replace(",", "")
+    _, body = extract_c3_body(parse_hex_response(frame_hex))
+    assert body[17] == 233
+    assert bytes(body[130:134]) == bytes([0x00, 0xA9, 0x04, 0x0A])
+    assert bytes(body[140:]) == bytes(247 - 140)
+
+
+@pytest.mark.parametrize("profile", list(ModelProfile))
+async def test_subtypes_probe_uses_adapter_build_query_for_every_dialect(
+    profile: ModelProfile,
+) -> None:
+    """Every registered dialect's subtypes probe must emit adapter.build_query(st) (#413)."""
+    from datetime import datetime
+
+    from custom_components.iletcomfort.probe_capture import (
+        PROBE_SUBTYPES,
+        _run_subtypes_probe,
+    )
+    from custom_components.iletcomfort.protocols import get_adapter
+    from custom_components.iletcomfort.protocols.profile import _SN8_PROFILES
+
+    profile_to_sn8 = {p: sn8 for sn8, p in _SN8_PROFILES.items()}
+    sn8 = None if profile is ModelProfile.STANDARD else profile_to_sn8[profile]
+    adapter = get_adapter(sn8)
+    assert adapter.profile is profile
+
+    sent: list[str] = []
+
+    class _FakeSession:
+        async def async_run_authenticated(self, func, *, reason: str):
+            return func()
+
+    class _FakeClient:
+        def query_hex_command(self, _code: str, cmd: str) -> str:
+            sent.append(cmd)
+            raise ApiError("Command failed: System error (code=1214)")
+
+    class _FakeLock:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *_exc):
+            return None
+
+    fake_coord = MagicMock()
+    fake_coord.sn8 = sn8
+    fake_coord.appliance_code = "APPL1"
+    fake_coord._write_lock = _FakeLock()
+    fake_coord.session = _FakeSession()
+    fake_coord.client = _FakeClient()
+
+    await _run_subtypes_probe(
+        fake_coord,
+        label=None,
+        captured_at=datetime(2026, 12, 4, tzinfo=UTC),
+    )
+
+    assert sent == [adapter.build_query(subtype) for subtype in PROBE_SUBTYPES]

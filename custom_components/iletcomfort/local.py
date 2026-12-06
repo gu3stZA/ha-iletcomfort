@@ -8,9 +8,10 @@ drop-in replacement for ``ILetComfortClient.send_hex_command``: everything above
 it (frame building, decoding, model profiles, entities) is unchanged.
 
 The Midea V3 framing, encryption and handshake come from ``msmart-ng``'s
-``msmart.lan.LAN``. That API is asyncio-based while ``ILetComfortClient`` is
-synchronous and runs in the executor, so requests are marshalled onto the
-Home Assistant event loop with ``run_coroutine_threadsafe``.
+``msmart.lan.LAN``. That API is asyncio-based. ``ILetComfortClient`` calls
+``async_send_hex_command`` from the event loop when it uses HA's websession
+(the normal case), and ``send_hex_command`` from the executor otherwise; the
+sync path marshals onto the event loop with ``run_coroutine_threadsafe``.
 """
 
 from __future__ import annotations
@@ -22,7 +23,10 @@ from typing import Any
 
 from .api import ApiError
 from .protocols.atw import (
-    ATW_ECO_MIN_LEN, ATW_ECO_SUBTYPE, ATW_SILENT_FULL_LEN, ATW_SILENT_SUBTYPE,
+    ATW_ECO_MIN_LEN,
+    ATW_ECO_SUBTYPE,
+    ATW_SILENT_FULL_LEN,
+    ATW_SILENT_SUBTYPE,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -142,6 +146,14 @@ class LocalTransport:
 
     # -- async API (event loop) --
 
+    async def async_send_hex_command(self, command_hex: str) -> str:
+        """Event-loop counterpart to :meth:`send_hex_command`."""
+        try:
+            frame = bytes.fromhex(command_hex)
+        except ValueError as err:
+            raise ApiError(f"Invalid command hex: {command_hex}") from err
+        return (await self.async_send(frame)).hex()
+
     async def async_send(self, frame: bytes) -> bytes:
         """Send one C3 frame, (re)connecting and authenticating as needed."""
         if self._lock is None:
@@ -198,8 +210,8 @@ class LocalTransport:
         lan, self._lan = self._lan, None
         if lan is not None:
             try:
-                lan._disconnect()  # noqa: SLF001 — msmart has no public close
-            except Exception:  # noqa: BLE001
+                lan._disconnect()
+            except Exception:
                 pass
 
 
@@ -215,10 +227,12 @@ async def async_validate_local(
 
     Used by the options flow to reject wrong host/token/key before saving.
     """
-    from .api import build_c3_query
+    from .protocols import get_adapter
 
+    # The model code is not known yet: the default dialect's status query.
+    query = get_adapter(None).build_query(0x01)
     transport = LocalTransport(loop, host, port, device_id, token, key)
     try:
-        return await transport.async_send(bytes.fromhex(build_c3_query(0x01)))
+        return await transport.async_send(bytes.fromhex(query))
     finally:
         await transport.async_close()

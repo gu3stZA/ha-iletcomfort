@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import dataclasses
 import math
+from collections.abc import Mapping
 from typing import Any
 
 from ..api import ITSSensors, ITSStatus
-from ..c3_basic import C3BasicStatus
 from ..commands import (
     HeatPumpCommand,
     SetBoostCommand,
@@ -28,13 +27,12 @@ from ..commands import (
     SetZoneTargetCommand,
     ZoneRunModeIntent,
 )
-from .probes import CounterSource, OptionalProbe, OverlayContext, ProbeOutcome
-from .push_energy import PushEnergyRules
+from .adapter import BaseProtocolAdapter
+from .codecs import decode_signed_i8, mask_tail_bytes
+from .probes import OptionalProbe, OverlayContext
 from .profile import ModelProfile
-from .read import ReadPlan, c3_sensors_read_plan, c3_status_read_plan
 from .views import (
     KJRH120L_ZONE1_READ_ONLY,
-    NO_ZONE2_VIEW,
     ClimateView,
     EntityCapabilities,
     EntitySupport,
@@ -144,11 +142,23 @@ KJRH120L_DHW_ENABLE_INDEX = 24
 KJRH120L_DHW_TANK_TEMP_INDEX = 49
 KJRH120L_OUTDOOR_TEMP_INDEX = 57
 KJRH120L_TEMP_SENTINEL = 0x7F
-KJRH120L_OUTDOOR_TEMP_OFFSET = 196
 KJRH120L_OUTDOOR_TEMP_MIN = -50
 KJRH120L_OUTDOOR_TEMP_MAX = 58
 KJRH120L_TANK_TEMP_MIN = -20
 KJRH120L_TANK_TEMP_MAX = 100
+
+# Subtype 0x10 (unit telemetry, 247 B, 8-byte header starting ``10 fe``):
+# live power/energy fields live at body[102..137] and the three 32-byte ASCII
+# serial blocks (iduSNCode, oduSNCode, hmiSNCode) start at body[140]
+# (T_0000_C3_17100003_2024011601.lua idx 1187..1282, #413).
+KJRH120L_UNIT_PARAMS_SUBTYPE = 0x10
+KJRH120L_HEADER_MARKER = 0xFE
+KJRH120L_UNIT_PARAMS_MASK_START = 140
+
+
+def mask_kjrh120l_unit_params_serial(body: bytes | bytearray) -> bytes:
+    """Return a KJRH-120L 0x10 body with body[140:] zeroed, length kept."""
+    return mask_tail_bytes(body, KJRH120L_UNIT_PARAMS_MASK_START)
 
 
 def _decode_kjrh120l_temp(
@@ -296,9 +306,7 @@ def decode_kjrh120l_status(body: bytearray | bytes) -> ITSStatus:
 
 def _decode_i8(raw: int) -> int | None:
     """Decode a signed 8-bit byte, treating 0xFF as unpopulated."""
-    if raw == 0xFF:
-        return None
-    return raw - 256 if raw >= 128 else raw
+    return decode_signed_i8(raw, sentinel=0xFF)
 
 
 def _decode_kjrh120l_fields(body: bytearray | bytes) -> dict[str, Any]:
@@ -385,12 +393,12 @@ def build_kjrh120l_query(subtype: int) -> str:
     1214); the app sends this form for every subtype it reads.
     """
     byte = _kjrh120l_byte(subtype, "query subtype")
-    return "ffff%02x%02x%02xff" % (byte, byte, byte)
+    return f"ffff{byte:02x}{byte:02x}{byte:02x}ff"
 
 
 def build_kjrh120l_set_temperature(temp: int) -> str:
     """Return the KJRH-120L short DHW-setpoint write command for ``temp`` °C."""
-    return "000701%02xff" % temp
+    return f"000701{temp:02x}ff"
 
 
 def _kjrh120l_byte(value: object, what: str) -> int:
@@ -401,14 +409,14 @@ def _kjrh120l_byte(value: object, what: str) -> int:
 
 def build_kjrh120l_zone1_setpoint(temp: int) -> str:
     """Return the Zone 1 setpoint write ``0004 01 <temp> ff``."""
-    return "000401%02xff" % _kjrh120l_byte(temp, "Zone 1 setpoint")
+    return "000401{:02x}ff".format(_kjrh120l_byte(temp, "Zone 1 setpoint"))
 
 
 def build_kjrh120l_run_mode(run_mode: int, zone1_setpoint: int) -> str:
     """Return the run mode write paired with the Zone 1 setpoint."""
     if isinstance(run_mode, bool) or run_mode not in _KJRH120L_CAPTURED_RUN_MODES:
         raise ValueError(f"KJRH-120L run mode must be 2, 3 or 5, got {run_mode!r}")
-    return ("000301%02xff" % run_mode) + build_kjrh120l_zone1_setpoint(zone1_setpoint)
+    return (f"000301{run_mode:02x}ff") + build_kjrh120l_zone1_setpoint(zone1_setpoint)
 
 
 def build_kjrh120l_flag(field: int, on: bool) -> str:
@@ -422,7 +430,7 @@ def build_kjrh120l_flag(field: int, on: bool) -> str:
         raise ValueError(f"KJRH-120L field 0x{field:02x} is not a captured on/off field")
     if not isinstance(on, bool):
         raise ValueError(f"KJRH-120L field 0x{field:02x} value must be a bool, got {on!r}")
-    return "00%02x01%02xff" % (field, 1 if on else 0)
+    return f"00{field:02x}01{1 if on else 0:02x}ff"
 
 
 def kjrh120l_silent_block(body: bytes) -> dict[int, int]:
@@ -433,8 +441,8 @@ def kjrh120l_silent_block(body: bytes) -> dict[int, int]:
     ``05 fe 02 3a 02 45 00 0c``, the enables and the level are 0 or 1, and the
     timer bytes are a valid hour (0-23) and minute (0-59). A write is never
     built from a reply that fails this, so no timer byte is ever invented. The
-    0x05 probe (``ILetComfortClient.query_kjrh120l_silent``) uses the same
-    check, so an invalid block disables it for the session.
+    0x05 probe (``_KJRH120L_SILENT_PROBE`` via ``query_optional_probe``) uses
+    the same check, so an invalid block disables it for the session.
     """
     if len(body) < KJRH120L_SILENT_MIN_LEN or body[0] != KJRH120L_SILENT_SUBTYPE:
         raise ValueError(
@@ -482,7 +490,7 @@ def build_kjrh120l_silent(body: bytes, changes: Mapping[int, int]) -> str:
         if field not in block or value not in (0, 1):
             raise ValueError(f"Unsupported KJRH-120L Silent change 0x{field:02x}={value!r}")
         block[field] = value
-    return "".join("02%02x01%02xff" % (field, block[field]) for field in KJRH120L_SILENT_FIELDS)
+    return "".join(f"02{field:02x}01{block[field]:02x}ff" for field in KJRH120L_SILENT_FIELDS)
 
 
 def kjrh120l_silent_changes(command: SetSilentModeCommand | SetSilentLevelCommand) -> dict[int, int]:
@@ -841,37 +849,31 @@ _KJRH120L_SILENT_PROBE = OptionalProbe(
     subtype=KJRH120L_SILENT_SUBTYPE,
     label="KJRH-120L silent",
     min_len=KJRH120L_SILENT_MIN_LEN,
-    fetcher="query_kjrh120l_silent",
+    command=build_kjrh120l_query(KJRH120L_SILENT_SUBTYPE),
+    validate=kjrh120l_silent_block,
+    query_label="KJRH-120L silent (0x05)",
     capability="kjrh120l_silent",
     diagnostics_key="0x05_kjrh120l_silent",
 )
 KJRH120L_PROBE_CATALOGUE: tuple[OptionalProbe, ...] = (_KJRH120L_SILENT_PROBE,)
 
 
-class Kjrh120lAdapter:
+class Kjrh120lAdapter(BaseProtocolAdapter):
     """Dialect adapter for KJRH-120L controllers (pure-DHW and dual Zone-1 + DHW)."""
 
     profile = ModelProfile.KJRH120L
-    periodic_status_push = True
-    accepts_status_push = True
-    push_energy: PushEnergyRules | None = None
-    offers_c3_basic_control = False
-    supports_primary_push = False
     probe_catalogue: tuple[OptionalProbe, ...] = KJRH120L_PROBE_CATALOGUE
+    dhw_default_target_range: tuple[float, float] | None = (
+        float(KJRH120L_DHW_TEMP_MIN),
+        float(KJRH120L_DHW_TEMP_MAX),
+    )
     latches_zone1_capability = True
-    polls_extended_telemetry = False
     # Silent is status body[21] only; the legacy ITS ctrl_flag is not decoded
     # for this controller, so a body without body[21] reads unknown.
     legacy_silent_flag = False
 
     def build_query(self, subtype: int) -> str:
         return build_kjrh120l_query(subtype)
-
-    def plan_status_read(self) -> ReadPlan[ITSStatus]:
-        return c3_status_read_plan(self)
-
-    def plan_sensors_read(self) -> ReadPlan[ITSSensors]:
-        return c3_sensors_read_plan(self)
 
     def decode_status(self, status: ITSStatus) -> ITSStatus:
         return decode_kjrh120l_status(status.raw_body)
@@ -886,9 +888,6 @@ class Kjrh120lAdapter:
             t4_temp=kjrh120l_status(status).outdoor_temp,
             th_temp=status.box_bottom_temp,
         )
-
-    def sensors_placeholder(self, raw_0x02: bytes) -> bool | None:
-        return None
 
     def optional_probes(
         self,
@@ -908,9 +907,6 @@ class Kjrh120lAdapter:
             return ()
         return (_KJRH120L_SILENT_PROBE,)
 
-    def reusable_subtypes(self, *, regular_polling: bool) -> tuple[int, ...]:
-        return ()
-
     def apply_overlays(
         self,
         status: ITSStatus,
@@ -928,14 +924,6 @@ class Kjrh120lAdapter:
         )
         return status, sensors
 
-    def counter_source_candidate(
-        self, probe_outcomes: Mapping[int, ProbeOutcome]
-    ) -> CounterSource | None:
-        return None
-
-    def counter_source_final(self, probe_outcomes: Mapping[int, ProbeOutcome]) -> bool:
-        return False
-
     def observed_zone1(self, status: ITSStatus) -> bool:
         # body[8:10] follow the Zone 1 / Zone 2 power state (00 00 while
         # Zone 1 is off), so the coordinator latches one positive frame.
@@ -946,9 +934,6 @@ class Kjrh120lAdapter:
         if not body:
             return "kjrh120l_unclassified"
         return "kjrh120l_dual" if kjrh120l_has_zone1(body) else "kjrh120l_pure_dhw"
-
-    def climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
-        return sensors.twin_temp if sensors is not None else None
 
     def climate_temp_bounds(
         self, status: ITSStatus | None, set_mode: int | None
@@ -962,14 +947,6 @@ class Kjrh120lAdapter:
 
     def climate_view(self, status: ITSStatus | None, ctx: ViewContext) -> ClimateView:
         return kjrh120l_climate_view(status, ctx)
-
-    def zone2_climate_view(
-        self, status: ITSStatus | None, ctx: ViewContext
-    ) -> ClimateView:
-        return NO_ZONE2_VIEW
-
-    def c3_basic(self, status: ITSStatus | None) -> C3BasicStatus | None:
-        return None
 
     def dhw_target_temp(self, status: ITSStatus) -> float | None:
         dhw_setpoint = kjrh120l_status(status).dhw_setpoint

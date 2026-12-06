@@ -11,7 +11,14 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.iletcomfort.api import ApiError, AuthError, ITSSensors, ITSStatus, MODE_COOL, MODE_HEAT
+from custom_components.iletcomfort.api import (
+    MODE_COOL,
+    MODE_HEAT,
+    ApiError,
+    AuthError,
+    ITSSensors,
+    ITSStatus,
+)
 from custom_components.iletcomfort.const import (
     CONF_APPLIANCE_CODE,
     CONF_OPERATION_MODE,
@@ -21,15 +28,6 @@ from custom_components.iletcomfort.const import (
     REGION_EU,
 )
 from custom_components.iletcomfort.coordinator import ILetComfortCoordinator
-from custom_components.iletcomfort.protocols.atw import atw_features, decode_atw_status
-from custom_components.iletcomfort.protocols.profile import (
-    AQUAPURA_SN8,
-    ATW_SN8,
-    KJRH120L_SN8,
-    KJR86T3_SN8,
-    KJRH120L2_SN8,
-    ModelProfile,
-)
 from custom_components.iletcomfort.protocols import (
     AquapuraAdapter,
     AtwAdapter,
@@ -41,11 +39,20 @@ from custom_components.iletcomfort.protocols import (
     is_kjrh120l_dual_state,
     merge_atw_energy_notify,
 )
+from custom_components.iletcomfort.protocols.atw import atw_features, decode_atw_status
+from custom_components.iletcomfort.protocols.profile import (
+    AQUAPURA_SN8,
+    ATW_SN8,
+    KJR86T3_SN8,
+    KJRH120L2_SN8,
+    KJRH120L_SN8,
+    ModelProfile,
+)
 from tests.kjrh120l_snapshots import KJRH120L_SNAPSHOT_A, KJRH120L_SNAPSHOT_B
+from tests.push_helpers import push_status
 from tests.snapshot_helpers import make_state
 from tests.test_atw_unit_params import NORDIS_UNIT_PARAMS_0X10
 from tests.test_dialect_profiles import ATW_PLACEHOLDER_SENSORS_BODY, NORDIS_ATW_STATUS_FRAMES
-from tests.push_helpers import push_status
 
 
 def test_get_adapter_resolves_all_profiles_and_sn8() -> None:
@@ -346,20 +353,21 @@ def test_dialect_selection_hooks_per_adapter() -> None:
     assert atw.optional_probes(atw_status, placeholder, zone1_latched=False) == (
         OptionalProbe(
             0x10, "unit parameters", 65,
-            fetcher="query_atw_unit_params", capability="atw_unit_params",
+            query_label="ATW unit_params (0x10)", capability="atw_unit_params",
             diagnostics_key="0x10_unit_params",
         ),
         OptionalProbe(
             0x0A, "HMI parameters", 6, requires=0x10,
-            fetcher="query_atw_hmi_params", capability="atw_hmi_params",
+            query_label="ATW hmi_params (0x0A)", capability="atw_hmi_params",
             diagnostics_key="0x0a_hmi_params",
         ),
         OptionalProbe(
-            0x05, "silent", 2, fetcher="query_atw_silent", capability="atw_silent",
+            0x05, "silent", 2, query_label="ATW silent (0x05)", capability="atw_silent",
             diagnostics_key="0x05_silent",
         ),
         OptionalProbe(
-            0x07, "eco", 2, fetcher="query_atw_eco", capability="atw_eco",
+            0x07, "eco", 2, expected_types=(0x07, 0x05),
+            query_label="ATW eco (0x07)", capability="atw_eco",
             diagnostics_key="0x07_eco",
         ),
     )
@@ -540,8 +548,7 @@ def test_build_snapshot_retained_mode_applies_only_0x10_counters() -> None:
     assert full.status.exv_drg != status.exv_drg
     assert retained.status.total_kwh == full.status.total_kwh
     assert retained.status.total_thermal_kwh == full.status.total_thermal_kwh
-    # Sensor-side 0x10 values are not re-applied in retained mode; the
-    # retained sensors already carry them from the poll.
+    # Sensor-side live 0x10 values are not applied in retained mode (#372).
     assert retained.sensors is not None
     assert retained.sensors.raw_body == ATW_PLACEHOLDER_SENSORS_BODY
 

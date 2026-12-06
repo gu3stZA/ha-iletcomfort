@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.54.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.53.0...v0.54.0) (2026-12-05)
+
+
+### Features
+
+* **i18n:** add EU community localizations (de, pl, fr, it, es, pt, nl, bg) and CI validation ([#447](https://github.com/tgenov/ha-iletcomfort/issues/447)) ([2debb27](https://github.com/tgenov/ha-iletcomfort/commit/2debb27b06ad58c06dbec1bb1b86f5ca1c0822ce))
+
+## [0.53.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.52.2...v0.53.0) (2026-12-05)
+
+
+### Features
+
+* upgrade integration for Gold and Platinum HA Quality Scale standards ([#441](https://github.com/tgenov/ha-iletcomfort/issues/441)) ([4354395](https://github.com/tgenov/ha-iletcomfort/commit/4354395de905e37c78c5094c80f5f06f9d0cf070))
+
+## [0.52.2](https://github.com/tgenov/ha-iletcomfort/compare/v0.52.1...v0.52.2) (2026-12-05)
+
+
+### Bug Fixes
+
+* guard unknown energy region, return None on missing state, and narrow _poll catches ([#425](https://github.com/tgenov/ha-iletcomfort/issues/425)) ([#435](https://github.com/tgenov/ha-iletcomfort/issues/435)) ([f2f287c](https://github.com/tgenov/ha-iletcomfort/commit/f2f287c56e2f9fdae77759ba49c62d5c76553e20))
+
+## [0.52.1](https://github.com/tgenov/ha-iletcomfort/compare/v0.52.0...v0.52.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **atw:** detect all-idle 0x02 schedule frames with mixed slot temps ([#419](https://github.com/tgenov/ha-iletcomfort/issues/419)) ([#422](https://github.com/tgenov/ha-iletcomfort/issues/422)) ([dd91bcc](https://github.com/tgenov/ha-iletcomfort/commit/dd91bcc2ab9e4fb2eeffb9a758a2c61b5ba5b764))
+* **health:** detect sustained 0x04 operating-flag contradictions in combined mode ([#385](https://github.com/tgenov/ha-iletcomfort/issues/385)) ([#420](https://github.com/tgenov/ha-iletcomfort/issues/420)) ([be53839](https://github.com/tgenov/ha-iletcomfort/commit/be53839febb8efa953f5c46eadb134c34a430b6f))
+
+## [0.52.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.51.2...v0.52.0) (2026-12-04)
+
+
+### Features
+
+* **energy:** poll cloud getEnergyLatest for live electrical and thermal power ([#412](https://github.com/tgenov/ha-iletcomfort/issues/412)) ([#417](https://github.com/tgenov/ha-iletcomfort/issues/417)) ([ef4c028](https://github.com/tgenov/ha-iletcomfort/commit/ef4c0281c308dfad3f6ab1bdd9a6ce17a61a27c6))
+
+## [0.51.2](https://github.com/tgenov/ha-iletcomfort/compare/v0.51.1...v0.51.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **probe:** use dialect build_query in subtypes probe and preserve KJRH-120L 0x10 telemetry ([#413](https://github.com/tgenov/ha-iletcomfort/issues/413)) ([#414](https://github.com/tgenov/ha-iletcomfort/issues/414)) ([1502ff7](https://github.com/tgenov/ha-iletcomfort/commit/1502ff773637c2dc4513ffcee693dc5f40f6d33f))
+
 ## [0.51.1](https://github.com/tgenov/ha-iletcomfort/compare/v0.51.0...v0.51.1) (2026-12-03)
 
 

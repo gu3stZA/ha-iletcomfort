@@ -11,23 +11,24 @@ in **Download diagnostics**.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
-from functools import partial
 import logging
 import math
 import re
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import voluptuous as vol
-
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .c3_frame import build_c3_frame, build_c3_query, extract_c3_body, parse_hex_response
+from .c3_frame import extract_c3_body, parse_hex_response
 from .cloud import ApiError
 from .const import CONF_REGION, DEFAULT_REGION, DOMAIN
 from .energy_cloud import EnergyCloudClient, EnergyCloudError
+from .protocols import build_page_query, get_adapter, page_reply_matches
 from .protocols.redact import redact_frame_for_log
 
 if TYPE_CHECKING:
@@ -51,23 +52,11 @@ PROBE_SLOTS = ("a", "b")
 
 # Standard read-only page and subtype probe sets.
 PROBE_PAGES = (0x2010, 0x2F10, 0x2F12, 0x2F17)
-_PAGE_QUERY_TAIL = (0xFF, 0x1C, 0xFF, 0xFF, 0x00, 0xFF, 0xFF)
-_MIN_PAGE_BODY_LEN = 20
 PROBE_SUBTYPES = (0x01, 0x02, 0x05, 0x07, 0x0A, 0x10)
 
 
-def _build_page_query(page: int) -> str:
-    body = bytes([0x00, (page >> 8) & 0xFF, page & 0xFF, *_PAGE_QUERY_TAIL])
-    return build_c3_frame(0x03, body)
-
-
-def _page_reply_matches(body: bytes | bytearray, page: int) -> bool:
-    return (
-        len(body) >= _MIN_PAGE_BODY_LEN
-        and body[0] == 0x00
-        and body[1] == (page >> 8) & 0xFF
-        and body[2] == page & 0xFF
-    )
+_build_page_query = build_page_query
+_page_reply_matches = page_reply_matches
 
 MAX_TEMP_PROFILE_DAYS = 14
 _KNOWN_ENERGY_DATA_KEYS = frozenset(
@@ -234,7 +223,9 @@ def _capture_snapshot_payload(
     state = coordinator.data
     if state is None:
         raise HomeAssistantError(
-            "The heat pump has not reported any state yet; wait for the first poll or push."
+            "The heat pump has not reported any state yet; wait for the first poll or push.",
+            translation_domain=DOMAIN,
+            translation_key="probe_no_state",
         )
     return {
         "mode": PROBE_MODE_SNAPSHOT,
@@ -276,23 +267,34 @@ async def _run_pages_probe(
     captured_at: datetime,
 ) -> dict[str, Any]:
     results: dict[str, Any] = {}
+    use_async = getattr(coordinator.client, "uses_async_transport", False) is True
     async with coordinator._write_lock:
         for page in PROBE_PAGES:
             key = f"0x{page:04x}"
             cmd = _build_page_query(page)
             try:
-                raw_hex = await coordinator.session.async_run_authenticated(
-                    partial(
-                        coordinator.client.query_hex_command,
-                        coordinator.appliance_code,
-                        cmd,
-                    ),
-                    reason=f"diagnostic page probe {key}",
-                )
+                if use_async:
+                    raw_hex = await coordinator.session.async_run_authenticated_coro(
+                        partial(
+                            coordinator.client.async_query_hex_command,
+                            coordinator.appliance_code,
+                            cmd,
+                        ),
+                        reason=f"diagnostic page probe {key}",
+                    )
+                else:
+                    raw_hex = await coordinator.session.async_run_authenticated(
+                        partial(
+                            coordinator.client.query_hex_command,
+                            coordinator.appliance_code,
+                            cmd,
+                        ),
+                        reason=f"diagnostic page probe {key}",
+                    )
             except ApiError as err:
                 results[key] = {"outcome": "rejected", "error_code": _api_error_code(err)}
                 continue
-            except Exception as err:  # noqa: BLE001
+            except Exception as err:
                 results[key] = {"outcome": "error", "error_type": type(err).__name__}
                 continue
             try:
@@ -322,23 +324,35 @@ async def _run_subtypes_probe(
     captured_at: datetime,
 ) -> dict[str, Any]:
     results: dict[str, Any] = {}
+    adapter = get_adapter(coordinator.sn8)
+    use_async = getattr(coordinator.client, "uses_async_transport", False) is True
     async with coordinator._write_lock:
         for subtype in PROBE_SUBTYPES:
             key = f"0x{subtype:02x}"
-            cmd = build_c3_query(subtype)
+            cmd = adapter.build_query(subtype)
             try:
-                raw_hex = await coordinator.session.async_run_authenticated(
-                    partial(
-                        coordinator.client.query_hex_command,
-                        coordinator.appliance_code,
-                        cmd,
-                    ),
-                    reason=f"diagnostic page probe {key}",
-                )
+                if use_async:
+                    raw_hex = await coordinator.session.async_run_authenticated_coro(
+                        partial(
+                            coordinator.client.async_query_hex_command,
+                            coordinator.appliance_code,
+                            cmd,
+                        ),
+                        reason=f"diagnostic subtype probe {key}",
+                    )
+                else:
+                    raw_hex = await coordinator.session.async_run_authenticated(
+                        partial(
+                            coordinator.client.query_hex_command,
+                            coordinator.appliance_code,
+                            cmd,
+                        ),
+                        reason=f"diagnostic subtype probe {key}",
+                    )
             except ApiError as err:
                 results[key] = {"outcome": "rejected", "error_code": _api_error_code(err)}
                 continue
-            except Exception as err:  # noqa: BLE001
+            except Exception as err:
                 results[key] = {"outcome": "error", "error_type": type(err).__name__}
                 continue
             try:
@@ -378,7 +392,9 @@ async def _run_energy_temp_profile_probe(
     sn = meta.get("sn") if isinstance(meta, dict) else None
     if not isinstance(sn, str) or not sn:
         raise HomeAssistantError(
-            "Appliance serial is not available yet; wait for the integration to finish setup."
+            "Appliance serial is not available yet; wait for the integration to finish setup.",
+            translation_domain=DOMAIN,
+            translation_key="probe_serial_unavailable",
         )
     entry = coordinator.config_entry
     region = (
@@ -390,6 +406,7 @@ async def _run_energy_temp_profile_probe(
         None,
         region,
         lambda: coordinator.client.access_token,
+        websession=async_get_clientsession(coordinator.hass),
     )
     day_entries: list[tuple[date, Any]] = []
     errors: list[dict[str, Any]] = []
@@ -397,10 +414,16 @@ async def _run_energy_temp_profile_probe(
         for offset in range(days):
             target_day = start_day + timedelta(days=offset)
             try:
-                data = await coordinator.session.async_run_authenticated(
-                    partial(energy_client.get_hour_info_list, sn, target_day),
-                    reason="diagnostic energy temperature profile",
-                )
+                if getattr(energy_client, "uses_async_transport", False) is True:
+                    data = await coordinator.session.async_run_authenticated_coro(
+                        partial(energy_client.async_get_hour_info_list, sn, target_day),
+                        reason="diagnostic energy temperature profile",
+                    )
+                else:
+                    data = await coordinator.session.async_run_authenticated(
+                        partial(energy_client.get_hour_info_list, sn, target_day),
+                        reason="diagnostic energy temperature profile",
+                    )
             except EnergyCloudError as err:
                 errors.append(
                     {
@@ -410,7 +433,7 @@ async def _run_energy_temp_profile_probe(
                     }
                 )
                 day_entries.append((target_day, None))
-            except Exception as err:  # noqa: BLE001
+            except Exception as err:
                 errors.append(
                     {
                         "date": target_day.isoformat(),
@@ -452,9 +475,11 @@ async def async_run_probe(
         raise HomeAssistantError(
             "Cloud diagnostic probes are not available in phone app coexistence mode "
             "(to avoid interrupting the mobile app session). Use mode 'snapshot' to "
-            "capture the current cached/push state."
+            "capture the current cached/push state.",
+            translation_domain=DOMAIN,
+            translation_key="probe_phone_app_mode",
         )
-    captured_at = datetime.now(timezone.utc)
+    captured_at = datetime.now(UTC)
     if mode == PROBE_MODE_SNAPSHOT:
         if not coordinator._phone_app:
             await coordinator.async_refresh()
@@ -486,16 +511,23 @@ async def async_run_probe(
         )
         coordinator.probe_captures[PROBE_MODE_ENERGY_TEMP_PROFILE] = payload
         return payload
-    raise HomeAssistantError(f"Unsupported probe mode: {mode}")
+    raise HomeAssistantError(
+        f"Unsupported probe mode: {mode}",
+        translation_domain=DOMAIN,
+        translation_key="probe_unsupported_mode",
+        translation_placeholders={"mode": mode},
+    )
 
 
 def _resolve_coordinator(
     hass: HomeAssistant, entry_id: str
 ) -> ILetComfortCoordinator:
-    coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
+    coordinator: ILetComfortCoordinator | None = hass.data.get(DOMAIN, {}).get(entry_id)
     if coordinator is None:
         raise HomeAssistantError(
-            "The selected iLetComfort integration entry is not loaded."
+            "The selected iLetComfort integration entry is not loaded.",
+            translation_domain=DOMAIN,
+            translation_key="entry_not_loaded",
         )
     return coordinator
 

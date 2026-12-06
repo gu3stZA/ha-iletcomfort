@@ -21,13 +21,15 @@ PURE_CORE_FILES: tuple[Path, ...] = (
     PACKAGE_ROOT / "c3_frame.py",
     PACKAGE_ROOT / "capabilities.py",
     PACKAGE_ROOT / "commands.py",
+    PACKAGE_ROOT / "const.py",
     PACKAGE_ROOT / "counter_source.py",
     PACKAGE_ROOT / "energy_history.py",
+    PACKAGE_ROOT / "error_codes.py",
     PACKAGE_ROOT / "health.py",
     PACKAGE_ROOT / "mqtt_credentials.py",
     PACKAGE_ROOT / "probe_runner.py",
     PACKAGE_ROOT / "session.py",
-    *sorted(PROTOCOLS_DIR.glob("*.py")),
+    *sorted(PROTOCOLS_DIR.rglob("*.py")),
 )
 
 ENTITY_PLATFORM_FILES: tuple[Path, ...] = (
@@ -101,13 +103,13 @@ def test_protocols_do_not_import_runtime_adapters() -> None:
         "CounterSourceTracker",
     }
     violations: list[str] = []
-    for path in sorted(PROTOCOLS_DIR.glob("*.py")):
+    for path in sorted(PROTOCOLS_DIR.rglob("*.py")):
         modules, names = _imported_roots_and_names(_parse(path))
         bad_mods = sorted(modules & forbidden_modules)
         bad_syms = sorted(names & forbidden_symbols)
         if bad_mods or bad_syms:
             violations.append(
-                f"protocols/{path.name}: modules={bad_mods} symbols={bad_syms}"
+                f"protocols/{path.relative_to(PROTOCOLS_DIR)}: modules={bad_mods} symbols={bad_syms}"
             )
     assert not violations, (
         "Dialect modules in protocols/ must stay pure and independent of runtime adapters:\n"
@@ -117,14 +119,9 @@ def test_protocols_do_not_import_runtime_adapters() -> None:
 
 def test_no_model_profile_branching_outside_protocols() -> None:
     """Callers outside protocols/ must ask ProtocolAdapter, never branch on ModelProfile (#110)."""
-    allowed = {
-        PACKAGE_ROOT / "model_profiles.py",  # backwards-compatible re-export facade
-    }
     forbidden_symbols = {"ModelProfile", "resolve_profile"}
     violations: list[str] = []
     for path in sorted(PACKAGE_ROOT.glob("*.py")):
-        if path in allowed:
-            continue
         _, names = _imported_roots_and_names(_parse(path))
         bad = sorted(names & forbidden_symbols)
         if bad:
@@ -133,6 +130,14 @@ def test_no_model_profile_branching_outside_protocols() -> None:
         "Do not branch on ModelProfile outside protocols/ — add a behavior method "
         "or flag to ProtocolAdapter instead:\n" + "\n".join(violations)
     )
+
+
+def test_entity_platform_files_match_const_platforms() -> None:
+    """ENTITY_PLATFORM_FILES must cover every platform listed in const.PLATFORMS (#427)."""
+    from custom_components.iletcomfort.const import PLATFORMS
+
+    expected = {PACKAGE_ROOT / f"{platform}.py" for platform in PLATFORMS}
+    assert set(ENTITY_PLATFORM_FILES) == expected
 
 
 def _dotted(node: ast.expr) -> list[str] | None:
@@ -153,7 +158,7 @@ def _dialect_ref(parts: list[str], dialects: set[str]) -> str | None:
     A path that ends at the dialect module itself gives the symbol ``*``
     (the whole module); the allowlist never grants it.
     """
-    for i, (before, name) in enumerate(zip(parts, parts[1:])):
+    for i, (before, name) in enumerate(zip(parts, parts[1:], strict=False)):
         if before == "protocols" and name in dialects:
             symbol = parts[i + 2] if i + 2 < len(parts) else "*"
             return f"protocols.{name}.{symbol}"
@@ -220,24 +225,6 @@ DIALECT_IMPORT_ALLOWLIST: dict[str, set[str]] = {
         "protocols.atw.AtwFeatureStatus",
         "protocols.kjrh120l.Kjrh120lStatus",
         "protocols.kjrh120l2.Kjrh120l2Status",
-        # The ATW subtype fetchers that ``OptionalProbe.fetcher`` names
-        # (query_atw_*): subtype, minimum length and the 0x10 serial mask.
-        "protocols.atw.ATW_UNIT_PARAMS_SUBTYPE",
-        "protocols.atw.ATW_UNIT_PARAMS_MIN_LEN",
-        "protocols.atw.mask_atw_unit_params_serial",
-        "protocols.atw.ATW_HMI_PARAMS_SUBTYPE",
-        "protocols.atw.ATW_HMI_PARAMS_MIN_LEN",
-        "protocols.atw.ATW_SILENT_SUBTYPE",
-        "protocols.atw.ATW_SILENT_MIN_LEN",
-        "protocols.atw.ATW_ECO_SUBTYPE",
-        "protocols.atw.ATW_ECO_MIN_LEN",
-        # The KJRH-120L Silent fetcher (query_kjrh120l_silent, #69): subtype,
-        # minimum length, the short KJRH query and the Silent block check, so
-        # a reply that is not the Silent block disables the probe.
-        "protocols.kjrh120l.KJRH120L_SILENT_SUBTYPE",
-        "protocols.kjrh120l.KJRH120L_SILENT_MIN_LEN",
-        "protocols.kjrh120l.build_kjrh120l_query",
-        "protocols.kjrh120l.kjrh120l_silent_block",
     },
     # Fork: the LAN transport matches a reply to its request the way the
     # cloud fetcher does, including the short ATW 0x05 reply to a 0x07 ECO
@@ -247,17 +234,6 @@ DIALECT_IMPORT_ALLOWLIST: dict[str, set[str]] = {
         "protocols.atw.ATW_ECO_SUBTYPE",
         "protocols.atw.ATW_SILENT_FULL_LEN",
         "protocols.atw.ATW_SILENT_SUBTYPE",
-    },
-    # The KJRH-120L DHW number and the run mode select use the dialect's
-    # ranges and run-mode codes (#149).
-    "number.py": {
-        "protocols.kjrh120l.KJRH120L_DHW_TEMP_MAX",
-        "protocols.kjrh120l.KJRH120L_DHW_TEMP_MIN",
-    },
-    "select.py": {
-        "protocols.kjrh120l.KJRH120L_RUN_MODE_COOL",
-        "protocols.kjrh120l.KJRH120L_RUN_MODE_HEAT",
-        "protocols.kjrh120l.KJRH120L_RUN_MODE_AUTO",  # Auto, #69
     },
 }
 
@@ -303,6 +279,11 @@ def test_the_dialect_import_allowlist_has_no_stale_entry() -> None:
     [
         ("from .protocols.atw import X", {"protocols.atw.X"}),
         ("from .protocols.atw import X as Y\nY", {"protocols.atw.X"}),
+        ("from .protocols.atw.decode import X", {"protocols.atw.decode"}),
+        (
+            "import custom_components.iletcomfort.protocols.atw.decode",
+            {"protocols.atw.decode"},
+        ),
         ("from .protocols import atw\natw.Y", {"protocols.atw.*", "protocols.atw.Y"}),
         ("from . import protocols\nprotocols.atw.Z", {"protocols.atw.Z"}),
         ("from . import protocols\nprotocols.atw.Z.attr()", {"protocols.atw.Z"}),
@@ -358,7 +339,7 @@ def test_push_supervisor_does_not_import_the_coordinator() -> None:
 
 def test_entity_platforms_use_semantic_commands_only() -> None:
     """Entity platforms must route writes through HeatPumpCommand, never build raw hex (#113)."""
-    forbidden_modules = {"c3_frame"}
+    forbidden_modules = {"c3_frame", "c3_basic"}
     forbidden_calls = {
         "send_hex_command",
         "build_c3_frame",
@@ -455,3 +436,140 @@ def test_energy_cloud_client_has_no_home_assistant_imports() -> None:
     for name in sorted(allowed_siblings):
         sibling_modules, _ = _imported_roots_and_names(_parse(PACKAGE_ROOT / f"{name}.py"))
         assert "homeassistant" not in sibling_modules, name
+
+
+WIRE_BUILDER_SYMBOLS = {"build_c3_query", "build_c3_frame", "build_c3_set"}
+
+# Top-level modules outside protocols/ that legitimately reference raw AA-framed
+# C3 builders. New callers must ask ``get_adapter(sn8).build_query(...)`` or
+# ``plan_write(...)`` instead so dialects with non-AA framing (e.g. KJRH-120L
+# ``ffff<ss><ss><ss>ff``) are never silently bypassed (#413).
+WIRE_BUILDER_ALLOWLIST: dict[str, set[str]] = {
+    "c3_frame.py": {"build_c3_frame", "build_c3_query", "build_c3_set"},
+    "c3_basic.py": {"build_c3_frame"},
+    "api.py": {"build_c3_query"},
+}
+
+
+def _wire_builder_refs(tree: ast.Module) -> set[str]:
+    """Return raw C3 wire-builder symbols imported, defined, or called in ``tree``."""
+    _, imported = _imported_roots_and_names(tree)
+    found = imported & WIRE_BUILDER_SYMBOLS
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in WIRE_BUILDER_SYMBOLS:
+            found.add(node.name)
+        elif isinstance(node, ast.Attribute) and node.attr in WIRE_BUILDER_SYMBOLS:
+            found.add(node.attr)
+    return found
+
+
+def test_shared_modules_do_not_call_raw_c3_wire_builders() -> None:
+    """Shared modules must ask ProtocolAdapter instead of hardcoding AA wire builders (#413)."""
+    violations: list[str] = []
+    for path in sorted(PACKAGE_ROOT.glob("*.py")):
+        used = _wire_builder_refs(_parse(path))
+        extra = sorted(used - WIRE_BUILDER_ALLOWLIST.get(path.name, set()))
+        if extra:
+            violations.append(f"{path.name}: uses {extra}")
+    assert not violations, (
+        "Do not call raw AA C3 wire builders outside protocols/ — delegate to "
+        "get_adapter(sn8).build_query(...) or plan_write(...) instead:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_wire_builder_allowlist_has_no_stale_entry() -> None:
+    """Remove a wire-builder allowlist entry once its module no longer uses it."""
+    for name, allowed in WIRE_BUILDER_ALLOWLIST.items():
+        used = _wire_builder_refs(_parse(PACKAGE_ROOT / name))
+        assert allowed <= used, f"{name}: stale entries {sorted(allowed - used)}"
+
+
+def test_no_raw_aiohttp_client_session_instantiation() -> None:
+    """Integration code must never instantiate standalone aiohttp.ClientSession()."""
+    violations: list[str] = []
+    for path in sorted(PACKAGE_ROOT.rglob("*.py")):
+        tree = _parse(path)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "ClientSession":
+                violations.append(
+                    f"{path.relative_to(PACKAGE_ROOT)}:{node.lineno} calls ClientSession()"
+                )
+            elif (
+                isinstance(func, ast.Attribute)
+                and func.attr == "ClientSession"
+            ):
+                violations.append(
+                    f"{path.relative_to(PACKAGE_ROOT)}:{node.lineno} calls .{func.attr}()"
+                )
+    assert not violations, (
+        "Inject aiohttp.ClientSession via async_get_clientsession(hass) instead of "
+        "instantiating ClientSession() directly:\n" + "\n".join(violations)
+    )
+
+
+def test_entity_platforms_define_parallel_updates() -> None:
+    """Every Home Assistant entity platform module must explicitly define PARALLEL_UPDATES."""
+    missing: list[str] = []
+    for path in ENTITY_PLATFORM_FILES:
+        tree = _parse(path)
+        found = False
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "PARALLEL_UPDATES":
+                        if (
+                            isinstance(node.value, ast.Constant)
+                            and isinstance(node.value.value, int)
+                            and not isinstance(node.value.value, bool)
+                        ):
+                            found = True
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "PARALLEL_UPDATES"
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, int)
+                and not isinstance(node.value.value, bool)
+            ):
+                found = True
+        if not found:
+            missing.append(path.name)
+    assert not missing, (
+        "Entity platform modules must define integer PARALLEL_UPDATES:\n"
+        + "\n".join(missing)
+    )
+
+
+def test_protocols_have_no_ha_or_io_imports() -> None:
+    """protocols/ must remain 100% sans-I/O with zero HA, HTTP, MQTT, or OS/network imports."""
+    forbidden = {
+        "homeassistant",
+        "aiohttp",
+        "requests",
+        "paho",
+        "socket",
+        "ssl",
+        "urllib",
+        "http",
+        "pathlib",
+        "os",
+        "subprocess",
+        "tempfile",
+        "shutil",
+        "io",
+    }
+    violations: list[str] = []
+    for path in sorted(PROTOCOLS_DIR.rglob("*.py")):
+        modules, _ = _imported_roots_and_names(_parse(path))
+        bad = sorted(modules & forbidden)
+        if bad:
+            violations.append(
+                f"protocols/{path.relative_to(PROTOCOLS_DIR)}: imports {bad}"
+            )
+    assert not violations, (
+        "protocols/ must remain 100% pure sans-I/O:\n" + "\n".join(violations)
+    )

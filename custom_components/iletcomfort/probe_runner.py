@@ -19,10 +19,10 @@ No Home Assistant import: blocking client calls run through ``run_blocking``
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
 import logging
 import time
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from .api import ApiError, AuthError, ITSStatus
@@ -163,9 +163,13 @@ class OptionalProbeRunner:
         probe = self.probe_state(spec)
         if not probe.should_probe:
             return None
-        fetcher: Callable[[str], bytes] = getattr(client, spec.fetcher)
         try:
-            body = await self._run_blocking(fetcher, appliance_code)
+            if getattr(client, "uses_async_transport", False) is True:
+                body = await client.async_query_optional_probe(appliance_code, spec)
+            else:
+                body = await self._run_blocking(
+                    client.query_optional_probe, appliance_code, spec
+                )
         except AuthError:
             raise
         except ApiError as err:
@@ -186,7 +190,7 @@ class OptionalProbeRunner:
                     label,
                     err,
                 )
-        except Exception as err:  # noqa: BLE001 — transient error, retry later
+        except Exception as err:
             _LOGGER.debug(
                 "Optional subtype 0x%02X %s query failed: %s", subtype, label, err
             )

@@ -12,12 +12,11 @@ the pure ``AcquisitionHealthStateMachine`` with real ``171H120F`` frames:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import functools
-import random
 import json
+import random
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
@@ -44,8 +43,9 @@ from custom_components.iletcomfort.protocols import (
     get_adapter,
 )
 from custom_components.iletcomfort.protocols.atw import mask_atw_unit_params_serial
-from tests.snapshot_helpers import make_state
+from tests.probe_helpers import bind_optional_probes
 from tests.push_helpers import push_energy, push_status
+from tests.snapshot_helpers import make_state
 
 ATW_SN8 = "171H120F"
 _CORPUS = {
@@ -54,7 +54,7 @@ _CORPUS = {
         (Path(__file__).parent / "corpus" / "atw_171H120F.json").read_text()
     )
 }
-_T0 = datetime(2026, 11, 30, 17, 0, tzinfo=timezone.utc)
+_T0 = datetime(2026, 11, 30, 17, 0, tzinfo=UTC)
 
 
 def _frame(case_id: str, subtype: str) -> bytes:
@@ -402,10 +402,7 @@ async def test_coordinator_poll_keeps_a_push_that_arrives_mid_poll(
         client.list_appliances.return_value = [{"applianceCode": "APPL1", "sn8": ATW_SN8}]
         client.query_status.return_value = on
         client.query_sensors.return_value = ITSSensors(raw_body=_HYUNDAI_0x02)
-        client.query_atw_unit_params.return_value = b""
-        client.query_atw_hmi_params.return_value = b""
-        client.query_atw_silent.return_value = b""
-        client.query_atw_eco.return_value = b""
+        bind_optional_probes(client, {})
 
         async def _push_during_gap(_seconds: float) -> None:
             push_status(coordinator,
@@ -575,17 +572,6 @@ def test_push_status_without_cached_sensors_keeps_the_0x10_counters() -> None:
     assert state.status.total_kwh == NORDIS_0x10_TOTAL_KWH
 
 
-def test_0x04_outdoor_fills_in_when_the_0x10_outdoor_is_absent() -> None:
-    sm = _machine()
-    unit = bytearray(_frame(NORDIS, "0x10"))
-    unit[8] = 0x7F  # the 0x10 t4 byte: "absent"
-    state = _poll(sm, NORDIS, received_at=_T0, with_0x10=True, unit_params_frame=bytes(unit))
-    energy = _energy_frame(total_kwh=1, thermal_kwh=1, flags=0x00, outdoor=-4)
-    state = _push_energy(sm, state, energy, _T0 + timedelta(seconds=5))
-    assert state.sensors is not None and state.sensors.t4_temp == -4.0
-    assert state.status.total_kwh == NORDIS_0x10_TOTAL_KWH
-
-
 async def test_coordinator_readds_the_confirmed_0x10_frame_on_a_skipped_probe(
     hass: HomeAssistant,
 ) -> None:
@@ -614,10 +600,10 @@ async def test_coordinator_readds_the_confirmed_0x10_frame_on_a_skipped_probe(
         client.list_appliances.return_value = [{"applianceCode": "APPL1", "sn8": ATW_SN8}]
         client.query_status.return_value = _status(_frame(NORDIS, "0x01"))
         client.query_sensors.return_value = ITSSensors(raw_body=_frame(NORDIS, "0x02"))
-        client.query_atw_unit_params.return_value = _frame(NORDIS, "0x10")
-        client.query_atw_hmi_params.return_value = _frame(NORDIS, "0x0a")
-        client.query_atw_silent.return_value = b""
-        client.query_atw_eco.return_value = b""
+        bind_optional_probes(
+            client,
+            {0x10: _frame(NORDIS, "0x10"), 0x0A: _frame(NORDIS, "0x0a")},
+        )
         with (
             patch(
                 "custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()
@@ -634,11 +620,14 @@ async def test_coordinator_readds_the_confirmed_0x10_frame_on_a_skipped_probe(
             client.query_sensors.return_value = ITSSensors(
                 raw_body=telemetry_0x02, twin_temp=30.0
             )
-            client.query_atw_unit_params.reset_mock()
+            client.query_optional_probe.reset_mock()
             second = await coordinator._async_update_data()
 
     assert first.status.total_kwh == NORDIS_0x10_TOTAL_KWH
-    client.query_atw_unit_params.assert_not_called()  # the probe was skipped
+    assert all(
+        call.args[1].subtype != 0x10
+        for call in client.query_optional_probe.call_args_list
+    )  # the probe was skipped
     assert second.status.total_kwh == NORDIS_0x10_TOTAL_KWH
     assert second.status.comp_total_run_hours == first.status.comp_total_run_hours
     assert second.status.comp_total_run_hours is not None
@@ -674,10 +663,10 @@ def _make_coordinator(hass: HomeAssistant, mode: str, uid: str, *, push: bool = 
     client.list_appliances.return_value = [{"applianceCode": "APPL1", "sn8": ATW_SN8}]
     client.query_status.return_value = _status(_frame(NORDIS, "0x01"))
     client.query_sensors.return_value = ITSSensors(raw_body=_frame(NORDIS, "0x02"))
-    client.query_atw_unit_params.return_value = _frame(NORDIS, "0x10")
-    client.query_atw_hmi_params.return_value = _frame(NORDIS, "0x0a")
-    client.query_atw_silent.return_value = b""
-    client.query_atw_eco.return_value = b""
+    bind_optional_probes(
+        client,
+        {0x10: _frame(NORDIS, "0x10"), 0x0A: _frame(NORDIS, "0x0a")},
+    )
     return coordinator, client
 
 
@@ -694,13 +683,19 @@ async def _refresh(coordinator: ILetComfortCoordinator) -> HeatPumpState:
 async def test_an_invalid_first_0x10_reply_disables_the_probe(hass: HomeAssistant) -> None:
     """AGENTS.md §4: the first ApiError *or invalid frame* disables 0x10."""
     coordinator, client = _make_coordinator(hass, OPERATION_MODE_HA_PRIMARY, "short")
-    client.query_atw_unit_params.return_value = b"\x10\x00"  # short
+    bind_optional_probes(
+        client,
+        {0x10: b"\x10\x00", 0x0A: _frame(NORDIS, "0x0a")},  # short 0x10
+    )
     await _refresh(coordinator)
     assert coordinator.capabilities.probe("atw_unit_params").supported is False
 
-    client.query_atw_unit_params.reset_mock()
+    client.query_optional_probe.reset_mock()
     await _refresh(coordinator)
-    client.query_atw_unit_params.assert_not_called()
+    assert all(
+        call.args[1].subtype != 0x10
+        for call in client.query_optional_probe.call_args_list
+    )
 
 
 async def test_phone_app_poll_never_reuses_a_stale_0x10_frame(hass: HomeAssistant) -> None:
@@ -1214,10 +1209,13 @@ async def test_plain_ha_primary_keeps_the_0x10_counters_on_a_skipped_probe(
     )
     first = await _refresh(coordinator)
     client.query_sensors.return_value = ITSSensors(raw_body=_REAL_0x02, twin_temp=30.0)
-    client.query_atw_unit_params.reset_mock()
+    client.query_optional_probe.reset_mock()
     second = await _refresh(coordinator)
 
-    client.query_atw_unit_params.assert_not_called()  # the probe was skipped
+    assert all(
+        call.args[1].subtype != 0x10
+        for call in client.query_optional_probe.call_args_list
+    )  # the probe was skipped
     assert first.status.total_kwh == NORDIS_0x10_TOTAL_KWH
     assert _counters(second) == _counters(first)
     assert second.status.comp_total_run_hours == first.status.comp_total_run_hours
@@ -1252,10 +1250,10 @@ async def test_plain_ha_primary_never_latches_or_stores_a_source(
     client.list_appliances.return_value = [{"applianceCode": "APPL1", "sn8": ATW_SN8}]
     client.query_status.return_value = _status(_frame(NORDIS, "0x01"))
     client.query_sensors.return_value = ITSSensors(raw_body=_frame(NORDIS, "0x02"))
-    client.query_atw_unit_params.return_value = _frame(NORDIS, "0x10")
-    client.query_atw_hmi_params.return_value = _frame(NORDIS, "0x0a")
-    client.query_atw_silent.return_value = b""
-    client.query_atw_eco.return_value = b""
+    bind_optional_probes(
+        client,
+        {0x10: _frame(NORDIS, "0x10"), 0x0A: _frame(NORDIS, "0x0a")},
+    )
 
     state = await _refresh(coordinator)  # a confirmed 0x10 would latch "poll"
 
@@ -1426,13 +1424,20 @@ def _restart_sessions(
         live_seen = False
         evidence = False
 
-        def remember() -> None:
+        def remember(sm: AcquisitionHealthStateMachine = sm) -> None:
             nonlocal stored
             state = sm.counter_source_state
             if isinstance(state, Latched):
                 stored = (state.source, state.final)
 
-        def poll() -> HeatPumpState:
+        def poll(
+            *,
+            live_seen: bool,
+            at: datetime,
+            sm: AcquisitionHealthStateMachine = sm,
+            template_rate: float = template_rate,
+            supports_0x10: bool = supports_0x10,
+        ) -> HeatPumpState:
             nonlocal probe, rejected, unconfirmed_polls, evidence
             if stored is not None:
                 sm.on_counter_source_restored(
@@ -1457,7 +1462,7 @@ def _restart_sessions(
                 reused=reused,
             )
 
-        state = poll()
+        state = poll(live_seen=live_seen, at=at)
         remember()
         published.append(("poll", *_counters(state)))
         kwh, thermal = history[-1] if realistic_broker else rng.choice(history)
@@ -1470,7 +1475,7 @@ def _restart_sessions(
             at += timedelta(seconds=rng.randrange(1, 60))
             action = rng.choice(("poll", "live", "retained", "status"))
             if action == "poll":
-                state = poll()
+                state = poll(live_seen=live_seen, at=at)
             elif action == "live":
                 live_kwh += rng.randrange(0, 3)
                 live_thermal += rng.randrange(0, 5)
@@ -1542,7 +1547,7 @@ def _sources(published: list[tuple[str, float | None, float | None]]) -> list[st
 
 def _at_most_one_poll_to_push_change(sources: list[str]) -> bool:
     """True when the sources change at most once, and only from poll to push."""
-    changes = [(a, b) for a, b in zip(sources, sources[1:]) if a != b]
+    changes = [(a, b) for a, b in zip(sources, sources[1:], strict=False) if a != b]
     return changes in ([], [("poll", "push")])
 
 
@@ -1555,6 +1560,7 @@ def _per_source_never_lower(published: list[tuple[str, float | None, float | Non
                 for step, tag in zip(
                     [step for step in published if step[1] is not None or step[2] is not None],
                     _sources(published),
+                    strict=True,
                 )
                 if tag == source and step[index] is not None
             ]

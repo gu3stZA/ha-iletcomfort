@@ -47,25 +47,23 @@ import asyncio
 import functools
 import logging
 import re
-import sys
 import threading
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, cast
+from datetime import date, datetime, timedelta
+from typing import Any, Final, Protocol, TypeVar, cast
 from zoneinfo import ZoneInfo
 
 import requests
 import voluptuous as vol
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
@@ -104,38 +102,34 @@ from .energy_history import (
     parse_hourly,
 )
 from .energy_statistics import (
-    UNIT_KWH,
-    Baseline,
-    RowPlan,
     build_metadata,
     plan_reimport,
     statistic_id,
 )
+from .energy_store import (
+    RECORDER_TIMEOUT_SECONDS,
+    RecorderStatisticsStore,
+    RecorderTimeoutError,
+    StatisticsNotStoredError,
+    StatisticsStore,
+    StoredRange,
+    _same_rows,
+)
 from .session import AuthError, DollinSessionManager
-
-if TYPE_CHECKING:
-    from homeassistant.components.recorder.models import StatisticMetaData
 
 _LOGGER = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-# The vendor label rule (#281). The #265 runs show that an hourly label is the
-# START of the hour in UTC+1 in winter. It is not known if the vendor clock
-# follows DST in summer. These are the two candidates; the evidence tests in
-# tests/test_energy_time_rule_evidence.py pin what each one does. A
-# ``--day 2026-03-29`` run decides: 23 labels mean DST. 24 labels mean FIXED
-# only if the ``02:00`` value is real energy (non-zero, close to the hours next
-# to it) from a unit that ran that night; a DST vendor can fill the missing hour
-# with a zero. Otherwise the run is inconclusive.
+# The vendor label time zone (#281 / #265): winter active-hour check (12:00
+# non-zero at 11:09 UTC), 24-hour 2026-10-25 day, and 7-day summer outdoor-temp
+# profile (2026-09-15..21, Poland) rule out DST (UTC+2) and confirm fixed UTC+1
+# start-of-hour.
 #: UTC+1 all year. POSIX sign inversion: ``Etc/GMT-1`` is UTC+1.
 CANDIDATE_RULE_FIXED_UTC1: Final[TimeRule] = TimeRule.local_start(ZoneInfo("Etc/GMT-1"))
-#: CET in winter and CEST in summer.
+#: CET in winter and CEST in summer (historical candidate before #281).
 CANDIDATE_RULE_EUROPE_WARSAW: Final[TimeRule] = TimeRule.local_start(ZoneInfo("Europe/Warsaw"))
 
-# Settled by #281 / #265: winter active-hour check (12:00 non-zero at 11:09 UTC),
-# 24-hour 2026-10-25 day, and 7-day summer outdoor-temp profile (2026-09-15..21,
-# Poland) rule out DST (UTC+2) and confirm fixed UTC+1 start-of-hour.
 LABEL_TIME_RULE: TimeRule | None = CANDIDATE_RULE_FIXED_UTC1
 
 #: Days that each run reads again: today and the days before it. The vendor's
@@ -155,8 +149,6 @@ MAX_DAY_FAILURES: Final = 3
 #: Waits before the retries of one request after a transport error, an HTTP
 #: 5xx or ``errorCode 500`` (#278 note 5). Other errors are not retried.
 RETRY_DELAYS_SECONDS: Final = (5.0, 15.0)
-#: Longest wait for the recorder to commit one write.
-RECORDER_TIMEOUT_SECONDS: Final = 300.0
 
 _HOUR = timedelta(hours=1)
 _DAY = timedelta(days=1)
@@ -260,187 +252,6 @@ def parse_start_date(data: Any) -> date | None:
 def statistic_name(title: str, metric: Metric, category: Category) -> str:
     """Return the display name of a statistic, for example "Heat pump electricity heating"."""
     return f"{title} {_METRIC_NAMES[metric]} {_CATEGORY_NAMES[category]}"
-
-
-def _same_rows(new: Sequence[RowPlan], stored: Sequence[RowPlan]) -> bool:
-    if len(new) != len(stored):
-        return False
-    return all(
-        a.start == b.start
-        and abs(float(a.state) - float(b.state)) < 1e-9
-        and abs(float(a.sum) - float(b.sum)) < 1e-9
-        for a, b in zip(new, stored, strict=True)
-    )
-
-
-# ---------------------------------------------------------------------------
-# Statistics store (the recorder boundary)
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True, slots=True)
-class StoredRange:
-    """The stored rows that a re-import of ``[range_start, range_end)`` needs.
-
-    ``baseline`` is the ``sum`` before the range (None when no row is before
-    it), ``inside`` the stored rows in the range, and ``first_after`` the
-    first stored row after it. Values are not in the ``repr``.
-    """
-
-    baseline: Baseline | None
-    inside: tuple[RowPlan, ...]
-    first_after: RowPlan | None
-
-
-class StatisticsStore(Protocol):
-    """Reads and writes the rows of one external statistic."""
-
-    async def async_read(
-        self, statistic_id: str, range_start: datetime, range_end: datetime,
-    ) -> StoredRange:
-        """Return the stored rows around ``[range_start, range_end)``."""
-
-    async def async_write(
-        self,
-        metadata: StatisticMetaData,
-        rows: Sequence[RowPlan],
-        adjust_from: datetime | None,
-        delta: Decimal,
-    ) -> None:
-        """Write ``rows``, add ``delta`` to every row from ``adjust_from``, and wait."""
-
-
-class StatisticsNotStoredError(HomeAssistantError):
-    """The rows of a write are not in the database after the commit."""
-
-
-class RecorderTimeoutError(HomeAssistantError):
-    """The recorder did not commit a write in ``RECORDER_TIMEOUT_SECONDS``."""
-
-
-def _row_from_recorder(row: Mapping[str, Any]) -> RowPlan:
-    state, row_sum = row.get("state"), row.get("sum")
-    if state is None or row_sum is None:
-        raise ValueError("a stored statistics row has no state or sum")
-    return RowPlan(
-        datetime.fromtimestamp(row["start"], UTC),
-        Decimal(repr(float(state))),
-        Decimal(repr(float(row_sum))),
-    )
-
-
-class RecorderStatisticsStore:
-    """The statistics store of the Home Assistant recorder.
-
-    The reads run in the recorder executor. ``async_write`` waits until the
-    recorder has committed the write, so that the next read sees it and the
-    backfill progress is saved only after the rows are in the database.
-    """
-
-    _TYPES: Final = {"state", "sum"}
-
-    def __init__(self, hass: HomeAssistant, *, timeout: float = RECORDER_TIMEOUT_SECONDS) -> None:
-        self._hass = hass
-        self._timeout = timeout
-
-    async def async_read(
-        self, statistic_id: str, range_start: datetime, range_end: datetime,
-    ) -> StoredRange:
-        from homeassistant.components.recorder import get_instance
-
-        result: StoredRange = await get_instance(self._hass).async_add_executor_job(
-            self._read, statistic_id, range_start, range_end,
-        )
-        return result
-
-    def _during(
-        self, statistic_id: str, start: datetime, end: datetime | None,
-    ) -> list[RowPlan]:
-        from homeassistant.components.recorder.statistics import statistics_during_period
-
-        rows = statistics_during_period(
-            self._hass, start, end, {statistic_id}, "hour", None, self._TYPES,  # type: ignore[arg-type]
-        )
-        return [_row_from_recorder(row) for row in rows.get(statistic_id, [])]
-
-    def _read(self, statistic_id: str, range_start: datetime, range_end: datetime) -> StoredRange:
-        from homeassistant.components.recorder.statistics import get_last_statistics
-
-        last = get_last_statistics(
-            self._hass, 1, statistic_id, False, self._TYPES,  # type: ignore[arg-type]
-        ).get(statistic_id, [])
-        if not last:
-            return StoredRange(None, (), None)
-        newest = _row_from_recorder(last[0])
-        if newest.start < range_start:
-            # The common case for a backfill: the range comes after every row.
-            return StoredRange(Baseline(newest.start, newest.sum), (), None)
-        inside = tuple(self._during(statistic_id, range_start, range_end))
-        first_after: RowPlan | None = None
-        if newest.start >= range_end:
-            later = self._during(statistic_id, range_end, range_end + timedelta(days=31))
-            if not later:
-                later = self._during(statistic_id, range_end, None)
-            first_after = later[0] if later else None
-        anchor = inside[0] if inside else first_after
-        if anchor is None:  # pragma: no cover - newest is at or after range_start
-            raise ValueError("stored statistics changed during the read")
-        # The recorder has no "last row before a time" query. The sum before
-        # the range is the sum of the first stored row at or after the range
-        # start, minus its own state.
-        return StoredRange(
-            Baseline(range_start - _HOUR, anchor.sum - anchor.state), inside, first_after,
-        )
-
-    async def async_write(
-        self,
-        metadata: StatisticMetaData,
-        rows: Sequence[RowPlan],
-        adjust_from: datetime | None,
-        delta: Decimal,
-    ) -> None:
-        from homeassistant.components.recorder import get_instance
-        from homeassistant.components.recorder.statistics import (
-            async_add_external_statistics,
-        )
-
-        data = [row.as_statistic_data() for row in rows]
-        if data:
-            async_add_external_statistics(self._hass, metadata, data)
-        from homeassistant.components.recorder.tasks import SynchronizeTask
-
-        instance = get_instance(self._hass)
-        if adjust_from is not None:
-            instance.async_adjust_statistics(
-                metadata["statistic_id"], adjust_from, float(delta), UNIT_KWH,
-            )
-        # Do not use ``instance.async_block_till_done()``: it returns at once
-        # when the queue is empty, and the recorder thread can have taken the
-        # import task from the queue but not finished it. The queue is FIFO
-        # and has one worker, so this task completes after the import and the
-        # adjust tasks above.
-        done: asyncio.Future[None] = self._hass.loop.create_future()
-        instance.queue_task(SynchronizeTask(done))
-        try:
-            async with asyncio.timeout(self._timeout):
-                await done
-        except TimeoutError:
-            raise RecorderTimeoutError(
-                "The recorder did not commit the energy statistics in time"
-            ) from None
-        if rows:
-            # Read the last row back before the caller saves any progress.
-            last = max(rows, key=lambda row: row.start)
-            stored = await instance.async_add_executor_job(
-                self._stored_row, metadata["statistic_id"], last.start,
-            )
-            if stored is None or abs(float(stored.sum) - float(last.sum)) > 1e-6:
-                raise StatisticsNotStoredError(
-                    "The energy statistics are not in the database after the commit"
-                )
-
-    def _stored_row(self, statistic_id: str, start: datetime) -> RowPlan | None:
-        rows = self._during(statistic_id, start, start + _HOUR)
-        return rows[0] if rows else None
 
 
 # ---------------------------------------------------------------------------
@@ -599,12 +410,6 @@ def is_import_owner(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-def _classify_current() -> tuple[str, int | None]:
-    """Classify the exception that is being handled."""
-    err = sys.exc_info()[1]
-    return _classify(err) if isinstance(err, Exception) else ("unexpected", None)
-
-
 def _classify(err: Exception) -> tuple[str, int | None]:
     """Return ``(kind, code)`` of an error that a later run can repair.
 
@@ -656,8 +461,12 @@ class EnergyHistorySync:
         self._host = host
         if client is None:
             region = entry.data.get(CONF_REGION, DEFAULT_REGION)
-            # Its own requests session (note 4); the coordinator's token (note 1).
-            client = EnergyCloudClient(None, region, token_provider=lambda: host.client.access_token)
+            client = EnergyCloudClient(
+                None,
+                region,
+                token_provider=lambda: host.client.access_token,
+                websession=async_get_clientsession(hass),
+            )
         self._client: EnergyClient = client
         self._store: StatisticsStore = store if store is not None else RecorderStatisticsStore(hass)
         self._sleep = sleep if sleep is not None else _default_sleep
@@ -905,7 +714,7 @@ class EnergyHistorySync:
             _LOGGER.warning(
                 "Energy history sync failed (%s, code=%s); the next run tries again", kind, code,
             )
-        except Exception as err:  # noqa: BLE001 - keep the background task alive
+        except Exception as err:
             self.status.last_error = ("unexpected", None)
             _LOGGER.error("Unexpected energy history sync error: %s", type(err).__name__)
         else:
@@ -956,11 +765,11 @@ class EnergyHistorySync:
                 await self._async_import_days([day], rule, serial)
             except AuthError:
                 raise
-            except EnergyCloudError:
+            except EnergyCloudError as err:
                 count = self._record_day_failure(day)
                 if count < MAX_DAY_FAILURES:
                     raise
-                kind, code = _classify_current()
+                kind, code = _classify(err)
                 _LOGGER.warning(
                     "One day of the energy history failed in %d runs (%s, code=%s); "
                     "the backfill skips it",
@@ -1054,6 +863,15 @@ class EnergyHistorySync:
                     await self._sleep(wait)
             self._last_request_at = time.monotonic()
             self.status.requests += 1
+            use_async = getattr(self._client, "uses_async_transport", False) is True
+            async_method: Callable[..., Awaitable[T]] | None = (
+                getattr(self._client, f"async_{func.__name__}", None)
+                if use_async
+                else None
+            )
+            def _mark_reauth_used() -> None:
+                self._reauth_available = False
+
             call = functools.partial(self._call_client, func, *args)
             try:
                 if (
@@ -1062,32 +880,21 @@ class EnergyHistorySync:
                 ):
                     # HA primary: the coordinator's single-flight re-auth on
                     # 14005/12001. A 500 is an EnergyApiError and never logs in.
-                    token_before = self._host.client.access_token
-                    first_errors: list[BaseException] = []
-
-                    def tracked() -> T:
-                        try:
-                            return call()
-                        except BaseException as err:
-                            first_errors.append(err)
-                            raise
-
-                    try:
-                        return await self._host.session.async_run_authenticated(
-                            tracked, reason="energy history",
+                    if async_method is not None:
+                        return await self._host.session.async_run_authenticated_coro(
+                            functools.partial(async_method, *args),
+                            reason="energy history",
+                            on_reauth_attempt=_mark_reauth_used,
                         )
-                    except BaseException:
-                        # The first attempt was rejected, so the session tried
-                        # a re-auth (it can have failed with a network error
-                        # and an unchanged token). It is used for this pass.
-                        if first_errors and isinstance(first_errors[0], AuthError):
-                            self._reauth_available = False
-                        raise
-                    finally:
-                        if self._host.client.access_token != token_before:
-                            self._reauth_available = False
+                    return await self._host.session.async_run_authenticated(
+                        call,
+                        reason="energy history",
+                        on_reauth_attempt=_mark_reauth_used,
+                    )
                 # Phone app mode (never log in, #278 note 1), or the one
                 # re-auth of this pass is used: an auth error ends the pass.
+                if async_method is not None:
+                    return await async_method(*args)
                 result: T = await self.hass.async_add_executor_job(call)
                 return result
             except (EnergySignatureError, EnergyRegionError) as err:
@@ -1370,6 +1177,7 @@ __all__ = [
     "LABEL_TIME_RULE",
     "LOOKBACK_DAYS",
     "MAX_IMPORT_DAYS",
+    "RECORDER_TIMEOUT_SECONDS",
     "REPAIR_REGION",
     "REPAIR_SIGNATURE",
     "REQUEST_DELAY_SECONDS",

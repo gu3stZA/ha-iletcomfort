@@ -25,10 +25,9 @@ from .entity import (
     build_device_info,
     target_command,
 )
-from .protocols.kjrh120l import (
-    KJRH120L_DHW_TEMP_MAX,
-    KJRH120L_DHW_TEMP_MIN,
-)
+from .protocols import get_adapter
+
+PARALLEL_UPDATES = 1
 
 
 async def async_setup_entry(
@@ -63,7 +62,7 @@ class ILetComfortKjrh120lDhwSetpoint(
     """
 
     _attr_has_entity_name = True
-    _attr_name = "DHW Setpoint"
+    _attr_translation_key = "kjrh120l_dhw_setpoint"
     _attr_icon = "mdi:water-thermometer"
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
     _attr_native_step = 1.0
@@ -75,16 +74,21 @@ class ILetComfortKjrh120lDhwSetpoint(
         self._attr_device_info = build_device_info(coordinator)
 
     @property
-    def native_min_value(self) -> float:
+    def _limits(self) -> tuple[float, float] | None:
         state = self.coordinator.data
-        limits = state.dhw_target_range if state is not None else None
-        return float(limits[0]) if limits is not None else float(KJRH120L_DHW_TEMP_MIN)
+        if state is not None and state.dhw_target_range is not None:
+            return state.dhw_target_range
+        return get_adapter(self.coordinator.sn8).dhw_default_target_range
+
+    @property
+    def native_min_value(self) -> float:
+        limits = self._limits
+        return float(limits[0]) if limits is not None else DEFAULT_MIN_VALUE
 
     @property
     def native_max_value(self) -> float:
-        state = self.coordinator.data
-        limits = state.dhw_target_range if state is not None else None
-        return float(limits[1]) if limits is not None else float(KJRH120L_DHW_TEMP_MAX)
+        limits = self._limits
+        return float(limits[1]) if limits is not None else DEFAULT_MAX_VALUE
 
     @property
     def native_value(self) -> float | None:
@@ -113,7 +117,7 @@ class ILetComfortKjrh120lZone1Setpoint(
     """
 
     _attr_has_entity_name = True
-    _attr_name = "Zone 1 Target"
+    _attr_translation_key = "kjrh120l_zone1_setpoint"
     _attr_icon = "mdi:radiator"
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
     _attr_native_step = 1.0
@@ -160,12 +164,19 @@ class ILetComfortKjrh120lZone1Setpoint(
         if self._range is None:
             raise HomeAssistantError(
                 "The heat pump has not reported a valid Zone 1 range for its "
-                "current mode"
+                "current mode",
+                translation_domain=DOMAIN,
+                translation_key="zone1_range_unavailable",
             )
         # Commands reject non-finite values at construction; keep the refusal
         # the dialect gives for a value that is not a whole degree.
         if not math.isfinite(value):
-            raise HomeAssistantError(f"Zone 1 target must be a whole degree, got {value}")
+            raise HomeAssistantError(
+                f"Zone 1 target must be a whole degree, got {value}",
+                translation_domain=DOMAIN,
+                translation_key="zone1_target_not_whole_degree",
+                translation_placeholders={"value": str(value)},
+            )
         await self.coordinator.async_send_command(
             SetZoneTargetCommand(zone=1, temperature=value)
         )

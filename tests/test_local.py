@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant import data_entry_flow
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from msmart.lan import AuthenticationError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -65,8 +66,8 @@ KEY = "cd" * 32
 class FakeLAN:
     """Stand-in for msmart.lan.LAN recording calls."""
 
-    instances: list["FakeLAN"] = []
-    replies: list = []
+    instances: ClassVar[list[FakeLAN]] = []
+    replies: ClassVar[list[bytes]] = []
 
     def __init__(self, ip, port, device_id):
         self.ip, self.port, self.device_id = ip, port, device_id
@@ -314,7 +315,20 @@ async def test_local_mode_overrides_phone_app_restrictions(hass: HomeAssistant):
     assert coord._push_requested is False
 
     coord.async_request_refresh = AsyncMock()
-    with patch.object(coord.local_transport, "send_hex_command", return_value=LAN_STATUS.hex()) as send:
+    # HA injects its aiohttp session, so reads and writes take the async path;
+    # it must still go over the LAN, never the cloud.
+    assert coord.client.uses_async_transport is True
+    with (
+        patch.object(
+            coord.local_transport,
+            "async_send_hex_command",
+            AsyncMock(return_value=LAN_STATUS.hex()),
+        ) as send,
+        patch(
+            "custom_components.iletcomfort.cloud.DollinCloudClient.async_send_hex_command",
+            AsyncMock(side_effect=AssertionError("cloud used in local mode")),
+        ),
+    ):
         await coord.async_send_command(SetHvacModeCommand("heat"))
     query, write = [bytes.fromhex(call.args[0]) for call in send.call_args_list]
     assert query == STATUS_QUERY
@@ -375,7 +389,7 @@ async def test_cloud_mode_still_fails_on_login_failure(hass: HomeAssistant):
         coord = ILetComfortCoordinator(hass, entry)
     coord.client.load_token.return_value = False
     coord.client.login.side_effect = ApiError("cloud down")
-    with pytest.raises(ApiError):
+    with pytest.raises(ConfigEntryNotReady):
         await coord.async_first_refresh_with_login()
 
 
@@ -482,3 +496,18 @@ async def test_options_cloud_mode_needs_no_lan_fields(hass: HomeAssistant):
     assert entry.options[CONF_OPERATION_MODE] == OPERATION_MODE_HA_PRIMARY
     assert entry.options[CONF_CONNECTION_MODE] == CONNECTION_MODE_CLOUD
     assert not any(k.startswith("local_") for k in entry.options)
+
+
+async def test_async_send_hex_command_round_trips_hex(hass: HomeAssistant):
+    """The event-loop path (HA websession) hex-decodes, sends and hex-encodes."""
+    from custom_components.iletcomfort.local import LocalTransport
+
+    transport = LocalTransport(hass.loop, "10.0.0.5", 6444, 1, "aa", "bb")
+    with patch.object(
+        transport, "async_send", AsyncMock(return_value=LAN_STATUS)
+    ) as send:
+        reply = await transport.async_send_hex_command(STATUS_QUERY.hex())
+    send.assert_awaited_once_with(STATUS_QUERY)
+    assert reply == LAN_STATUS.hex()
+    with pytest.raises(ApiError):
+        await transport.async_send_hex_command("zz")

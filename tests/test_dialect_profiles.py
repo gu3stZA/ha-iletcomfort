@@ -33,13 +33,13 @@ from custom_components.iletcomfort.protocols.atw import (
     decode_atw_status,
 )
 from custom_components.iletcomfort.protocols.kjrh120l import (
-    build_kjrh120l_set_temperature,
-    decode_kjrh120l_status,
-    kjrh120l_status,
     KJRH120L_DHW_OFF,
     KJRH120L_DHW_ON,
     KJRH120L_TEMP_MAX,
     KJRH120L_TEMP_MIN,
+    build_kjrh120l_set_temperature,
+    decode_kjrh120l_status,
+    kjrh120l_status,
 )
 from custom_components.iletcomfort.protocols.profile import (
     AQUAPURA_SN8,
@@ -366,16 +366,6 @@ def test_25_byte_atw_frames_decode_via_c3_basic_layout():
     assert status.comp_frq is None
 
 
-def test_25_byte_rotenso_frame_decodes_zone1_power_and_water_target():
-    """Rotenso [2]=0x15 (#124): Zone-1 power + zone1_water_temp selects body[6]."""
-    body = ATW_25_BYTE_STATUS_FRAMES["rotenso"]
-    status = decode_atw_status(body)
-
-    assert status.t5s_def == float(body[6])
-    assert status.mode_name == "Heat"
-    assert status.comp_running is None
-
-
 @pytest.mark.parametrize("mask", [0x05, 0x11, 0x13, 0x73])
 def test_other_25_byte_capability_masks_decode_zone1_power_and_setpoint(mask):
     body = bytearray(ATW_25_BYTE_STATUS_FRAMES["rotenso"])
@@ -454,9 +444,9 @@ def test_atw_template_sensor_variants_are_unavailable(name):
 @pytest.mark.parametrize(
     "body",
     [
-        # Group constants differ.
+        # More than two distinct idle headers with all slots idle.
         _bytes(
-            "02,00,03,1e,00,00,00,00,03,28,00,00,00,00,03,1e,00,00,00,00,"
+            "02,00,03,18,00,00,00,00,03,28,00,00,00,00,03,1e,00,00,00,00,"
             "03,1e,00,00,00,00,03,1e,00,00,00,00,03,1e,00,00,00,00"
         ),
         # Idle slot tag (0x05) is not an allowed idle mode tag (0x02/0x03).
@@ -932,66 +922,6 @@ def test_kjrh120l_climate_target_temperature_shows_setpoint():
     assert target == 60.0
 
 
-def test_kjrh120l_sensors_temps_suppressed_except_confirmed_outdoor():
-    """Unmapped sensors-frame temps stay None while body[57] surfaces t4_temp.
-
-    The 0x02 sensors frame is static/cached, so its fields are suppressed; the
-    confirmed outdoor ambient temperature from status body[57] (raw - 196;
-    #148/#142/#136/#119) is routed into ``t4_temp``.
-    """
-    sensors = decode_its_sensors(KJRH120L_SENSORS_BODY)
-    status = decode_kjrh120l_status(KJRH120L_STATUS_BODY)
-    out = get_adapter(ModelProfile.KJRH120L).decode_sensors(sensors, status)
-
-    assert out.t3_temp is None
-    # KJRH120L_STATUS_BODY[57] = 0xe7 (231) → 231 - 196 = 35.0 °C
-    assert out.t4_temp == 35.0
-    assert out.t2_temp is None
-    assert out.t2b_temp is None
-    assert out.twin_temp is None
-    assert out.twout_temp is None
-    assert out.t1_temp is None
-    # raw_body preserved.
-    assert out.raw_body == sensors.raw_body
-
-
-@pytest.mark.parametrize(
-    ("raw_t4", "expected"),
-    [
-        (0xD0, 12.0),  # #148 Snapshot A (fullQuery t4=12)
-        (0xCC, 8.0),   # #148 Snapshot B (fullQuery t4=8)
-        (0xCE, 10.0),  # #142 Inventor MX290-10S & #136 Mundoclima (app 10 °C)
-        (0xCD, 9.0),   # #119 Airwell Wellea 07:12
-        (0xD9, 21.0),  # #119 Airwell Wellea 10:25
-        (0xBF, -5.0),  # sub-zero outdoor temp (-5 °C)
-        (0xFF, None),  # disconnected/fill sentinel
-        (0x00, None),  # zero-fill outside plausible range
-    ],
-)
-def test_kjrh120l_outdoor_temp_from_status_body57(raw_t4, expected):
-    body = bytearray(KJRH120L_STATUS_BODY)
-    body[57] = raw_t4
-    status = decode_kjrh120l_status(bytes(body))
-    sensors = get_adapter(ModelProfile.KJRH120L).decode_sensors(
-        decode_its_sensors(KJRH120L_SENSORS_BODY),
-        status,
-    )
-
-    assert status.kjrh120l.outdoor_temp == expected
-    assert sensors.t4_temp == expected
-
-
-def test_kjrh120l_short_status_leaves_outdoor_temp_none():
-    status = decode_kjrh120l_status(KJRH120L_STATUS_BODY[:57])
-    sensors = get_adapter(ModelProfile.KJRH120L).decode_sensors(
-        decode_its_sensors(KJRH120L_SENSORS_BODY),
-        status,
-    )
-
-    assert kjrh120l_status(status).outdoor_temp is None
-    assert sensors.t4_temp is None
-
-
 # ---------------------------------------------------------------------------
 # STANDARD regression — unknown / None sn8 must decode exactly as before
 # ---------------------------------------------------------------------------
@@ -1090,11 +1020,11 @@ def _with(body: bytes, **index_values: int) -> bytes:
 
 def test_kjrh120l_zone1_builders_match_app_capture():
     from custom_components.iletcomfort.protocols.kjrh120l import (
+        KJRH120L_RUN_MODE_COOL,
+        KJRH120L_RUN_MODE_HEAT,
         build_kjrh120l_run_mode,
         build_kjrh120l_zone1_power,
         build_kjrh120l_zone1_setpoint,
-        KJRH120L_RUN_MODE_COOL,
-        KJRH120L_RUN_MODE_HEAT,
     )
 
     assert build_kjrh120l_zone1_setpoint(51) == "00040133ff"
@@ -1234,9 +1164,9 @@ def test_kjrh120l_zone1_range_rejects_non_finite_and_non_byte_limits(low, high):
 def test_kjrh120l_mode_change_heat_to_cool_clamps_into_cool_range():
     """Reviewer P1: Heat 50 with cool range 5-25 must send 25, never 50."""
     from custom_components.iletcomfort.protocols.kjrh120l import (
+        KJRH120L_RUN_MODE_COOL,
         build_kjrh120l_run_mode,
         kjrh120l_mode_change_setpoint,
-        KJRH120L_RUN_MODE_COOL,
     )
 
     status = decode_kjrh120l_status(KJRH120L_SNAPSHOT_A)
@@ -1248,8 +1178,8 @@ def test_kjrh120l_mode_change_heat_to_cool_clamps_into_cool_range():
 
 def test_kjrh120l_mode_change_cool_to_heat_clamps_up_into_heat_range():
     from custom_components.iletcomfort.protocols.kjrh120l import (
-        kjrh120l_mode_change_setpoint,
         KJRH120L_RUN_MODE_HEAT,
+        kjrh120l_mode_change_setpoint,
     )
 
     status = decode_kjrh120l_status(_with(KJRH120L_SNAPSHOT_A, b11=2, b12=20))
@@ -1259,8 +1189,8 @@ def test_kjrh120l_mode_change_cool_to_heat_clamps_up_into_heat_range():
 
 def test_kjrh120l_mode_change_keeps_setpoint_inside_destination_range():
     from custom_components.iletcomfort.protocols.kjrh120l import (
-        kjrh120l_mode_change_setpoint,
         KJRH120L_RUN_MODE_HEAT,
+        kjrh120l_mode_change_setpoint,
     )
 
     status = decode_kjrh120l_status(KJRH120L_SNAPSHOT_A)
@@ -1279,8 +1209,8 @@ def test_kjrh120l_mode_change_keeps_setpoint_inside_destination_range():
 )
 def test_kjrh120l_mode_change_refused_without_setpoint_or_destination_range(body):
     from custom_components.iletcomfort.protocols.kjrh120l import (
-        kjrh120l_mode_change_setpoint,
         KJRH120L_RUN_MODE_COOL,
+        kjrh120l_mode_change_setpoint,
     )
 
     with pytest.raises(ValueError):

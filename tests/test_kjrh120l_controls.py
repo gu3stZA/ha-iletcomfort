@@ -35,13 +35,14 @@ from custom_components.iletcomfort.const import (
 from custom_components.iletcomfort.number import ILetComfortKjrh120lZone1Setpoint
 from custom_components.iletcomfort.protocols import build_snapshot, get_adapter
 from custom_components.iletcomfort.protocols.kjrh120l import (
+    KJRH120L_PROBE_CATALOGUE,
     KJRH120L_RUN_MODE_CURVE_ACTIVE,
     KJRH120L_ZONE1_CURVE_UNKNOWN,
     build_kjrh120l_query,
     decode_kjrh120l_status,
 )
-from custom_components.iletcomfort.protocols.views import PHONE_APP_READ_ONLY, ViewContext
 from custom_components.iletcomfort.protocols.profile import KJRH120L_SN8
+from custom_components.iletcomfort.protocols.views import PHONE_APP_READ_ONLY, ViewContext
 from custom_components.iletcomfort.select import (
     ILetComfortKjrh120lModeSelect,
     ILetComfortKjrh120lSilentLevelSelect,
@@ -53,6 +54,7 @@ from custom_components.iletcomfort.switch import (
     ILetComfortKjrh120lZone1CurveSwitch,
 )
 from tests.kjrh120l_snapshots import KJRH120L_SNAPSHOT_A, KJRH120L_SNAPSHOT_B
+from tests.probe_helpers import bind_optional_probes
 from tests.snapshot_helpers import make_state
 from tests.write_helpers import bind_write_path, sent_commands
 
@@ -120,7 +122,6 @@ def _coordinator(body: bytes, silent: bytes | None = None) -> MagicMock:
     coordinator.sn8 = KJRH120L_SN8
     coordinator.last_update_success = True
     coordinator.data = _state(body, silent)
-    coordinator.c3_basic_controllable = None
     return bind_write_path(coordinator, kjrh120l_zone1_latched=True)
 
 
@@ -195,7 +196,7 @@ def test_retained_0x05_keeps_level_only_while_enable_agrees_with_0x01():
 def test_real_0x05_reply_passes_the_client_extract_path():
     client = ILetComfortClient()
     with patch.object(client, "query_hex_command", return_value=SILENT_RAW) as query:
-        body = client.query_kjrh120l_silent("APPL1")
+        body = client.query_optional_probe("APPL1", KJRH120L_PROBE_CATALOGUE[0])
 
     query.assert_called_once_with("APPL1", "ffff050505ff")
     assert body == SILENT_REAL_BODY
@@ -224,7 +225,7 @@ def test_client_rejects_a_0x05_reply_without_the_full_header(index):
         patch.object(client, "query_hex_command", return_value=raw.hex(",")),
         pytest.raises(ApiError) as err,
     ):
-        client.query_kjrh120l_silent("APPL1")
+        client.query_optional_probe("APPL1", KJRH120L_PROBE_CATALOGUE[0])
 
     assert "21 body bytes" in str(err.value) or "unexpected" in str(err.value)
     assert raw[10:-1].hex() not in str(err.value).replace(",", "")
@@ -251,7 +252,8 @@ def test_silent_probe_has_its_own_fetcher_and_session_state():
     (probe,) = adapter.optional_probes(status, {}, zone1_latched=False)
 
     assert probe.subtype == 0x05
-    assert probe.fetcher == "query_kjrh120l_silent"
+    assert probe.command == SILENT_QUERY
+    assert probe.validate is not None
     assert probe.capability == "kjrh120l_silent"
     assert probe.min_len == 20
     assert adapter.probe_catalogue == (probe,)
@@ -366,7 +368,7 @@ async def test_curve_switch_reads_body16_and_writes_field_36():
     assert sent_commands(on.coordinator) == ["00360100ff"]
     assert sent_commands(off.coordinator) == ["00360101ff"]
     assert on.unique_id == "APPL1_kjrh120l_zone1_curve"
-    assert on.name == "Zone 1 Weather Curve"
+    assert on.translation_key == "kjrh120l_zone1_curve"
 
 
 @pytest.mark.parametrize(
@@ -465,7 +467,7 @@ async def test_fast_dhw_switch_reads_body19_and_writes_field_0b():
     assert entity.is_on is True
     assert sent_commands(entity.coordinator) == ["000b0101ff", "000b0100ff"]
     assert entity.unique_id == "APPL1_kjrh120l_fast_dhw"
-    assert entity.name == "Fast DHW"
+    assert entity.translation_key == "kjrh120l_fast_dhw"
 
 
 async def test_tbh_switch_reads_body18_and_writes_field_0a():
@@ -477,7 +479,7 @@ async def test_tbh_switch_reads_body18_and_writes_field_0a():
     assert entity.is_on is True
     assert sent_commands(entity.coordinator) == ["000a0101ff", "000a0100ff"]
     assert entity.unique_id == "APPL1_kjrh120l_tbh"
-    assert entity.name == "TBH"
+    assert entity.translation_key == "kjrh120l_tbh"
 
 
 async def test_dropped_fast_dhw_request_stays_off():
@@ -517,7 +519,7 @@ async def test_silent_switch_reads_body21_and_sends_whole_block():
         SET_SILENT_ON,
     ]
     assert entity.unique_id == "APPL1_kjrh120l_silent"
-    assert entity.name == "Silent Mode"
+    assert entity.translation_key == "kjrh120l_silent"
 
 
 async def test_silent_off_matches_the_app_capture_with_timer1_armed():
@@ -586,7 +588,7 @@ async def test_silent_level_select_reads_0x05_and_writes_level_only():
         SET_SILENT_ON,
     ]
     assert entity.unique_id == "APPL1_kjrh120l_silent_level"
-    assert entity.name == "Silent Level"
+    assert entity.translation_key == "kjrh120l_silent_level"
 
 
 async def test_silent_level_select_unavailable_without_0x05():
@@ -638,7 +640,7 @@ def mock_client():
         client = cls.return_value
         client.load_token.return_value = True
         client.query_sensors.return_value = ITSSensors()
-        client.query_kjrh120l_silent.return_value = SILENT_REAL_BODY
+        bind_optional_probes(client, {0x05: SILENT_REAL_BODY})
         yield client
 
 
@@ -685,15 +687,20 @@ async def test_latched_dual_unit_gets_new_entities_and_probes_0x05(
     ):
         assert hass.states.get(ids[unique_id]).state == STATE_OFF
     assert hass.states.get(ids["APPL1_kjrh120l_silent_level"]).state == "Super silent"
-    mock_client.query_kjrh120l_silent.assert_called_with("APPL1")
-    mock_client.query_atw_silent.assert_not_called()
+    mock_client.query_optional_probe.assert_called_with(
+        "APPL1", KJRH120L_PROBE_CATALOGUE[0]
+    )
+    assert all(
+        call.args[1].capability == "kjrh120l_silent"
+        for call in mock_client.query_optional_probe.call_args_list
+    )
     mock_client.send_hex_command.assert_not_called()
 
 
 async def test_rejected_0x05_leaves_level_unavailable(hass: HomeAssistant, mock_client):
     from custom_components.iletcomfort.api import ApiError
 
-    mock_client.query_kjrh120l_silent.side_effect = ApiError("code=1214")
+    bind_optional_probes(mock_client, {0x05: ApiError("code=1214")})
     entry = await _setup(hass, mock_client, KJRH120L_SNAPSHOT_B, latched=True)
     coordinator = hass.data[DOMAIN][entry.entry_id]
     await coordinator.async_refresh()
@@ -703,7 +710,7 @@ async def test_rejected_0x05_leaves_level_unavailable(hass: HomeAssistant, mock_
     assert hass.states.get(ids["APPL1_kjrh120l_silent_level"]).state == STATE_UNAVAILABLE
     assert hass.states.get(ids["APPL1_kjrh120l_silent"]).state == STATE_OFF
     # Disabled for the session after the first rejection, in its own state.
-    assert mock_client.query_kjrh120l_silent.call_count == 1
+    assert mock_client.query_optional_probe.call_count == 1
     assert coordinator.capabilities.probe("kjrh120l_silent").supported is False
     assert coordinator.capabilities.probe("atw_silent").supported is None
 
@@ -712,7 +719,7 @@ async def test_never_dual_unit_gets_no_new_entities(hass: HomeAssistant, mock_cl
     await _setup(hass, mock_client, KJRH120L_SNAPSHOT_B, latched=False)
 
     assert not any(_entity_ids(hass).values())
-    mock_client.query_kjrh120l_silent.assert_not_called()
+    mock_client.query_optional_probe.assert_not_called()
 
 
 def test_cool_mode_zone1_curve_reads_body79_and_writes_0x35():
