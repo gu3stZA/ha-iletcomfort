@@ -92,6 +92,17 @@ def _lan_errors() -> tuple[type[BaseException], ...]:
     )
 
 
+class LocalLinkError(ApiError):
+    """The LAN link failed: no connection, a timeout or no matching reply.
+
+    ``transient`` tells callers this says nothing about what the unit
+    supports, unlike a cloud rejection (code=1214): the optional probe runner
+    asks again instead of disabling the subtype on the first failure.
+    """
+
+    transient = True
+
+
 class LocalTransport:
     """Send C3 frames to the heat pump directly over the Midea V3 LAN protocol."""
 
@@ -140,7 +151,7 @@ class LocalTransport:
             reply = future.result(self._timeout + 5)
         except concurrent.futures.TimeoutError as err:
             future.cancel()
-            raise ApiError(
+            raise LocalLinkError(
                 f"Local command to {self._host} timed out"
             ) from err
         return reply.hex()
@@ -194,11 +205,11 @@ class LocalTransport:
                 # Drop the connection so the next call starts a fresh
                 # connect + V3 handshake instead of reusing a dead session.
                 self._lan = None
-                raise ApiError(
+                raise LocalLinkError(
                     f"Local command to {self._host} failed: "
                     f"{type(err).__name__}: {err}"
                 ) from err
-        raise ApiError(
+        raise LocalLinkError(
             f"Local command to {self._host} got no matching reply for "
             f"{redact_frame_hex_for_log(frame.hex())}"
         )

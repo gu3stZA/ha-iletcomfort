@@ -8,7 +8,9 @@ rest, so the coordinator never names a dialect subtype:
 - the session probe state (one ``ProbeState`` per probe, in
   ``DeviceCapabilities``, keyed by ``OptionalProbe.capability``): a first
   ``ApiError`` or invalid reply disables the probe for the session
-  (AGENTS.md §4), a later error is transient;
+  (AGENTS.md §4), a later error is transient. An error marked
+  ``transient`` (a LAN link failure) disables an undecided probe only after
+  ``TRANSIENT_PROBE_LIMIT`` failures in a row, so one glitch does not;
 - the last valid reply per subtype, reused on a transient error and for a
   reusable subtype that this poll did not ask for;
 - the subtypes asked for in the current poll, for the probe outcomes.
@@ -32,6 +34,11 @@ from .protocols import OptionalProbe, ProbeOutcome, ProtocolAdapter
 _LOGGER = logging.getLogger(__name__)
 
 RunBlocking = Callable[..., Awaitable[Any]]
+
+# Failures in a row, each marked ``transient``, before an undecided probe is
+# disabled for the session. A subtype the unit never answers over the LAN
+# still gets disabled; a single dropped connection does not.
+TRANSIENT_PROBE_LIMIT = 3
 
 
 @dataclass(frozen=True)
@@ -76,12 +83,15 @@ class OptionalProbeRunner:
         # Optional subtypes the dialect asked for in the current poll (#314):
         # an undecided probe that is asked again differs from one not asked.
         self._requested: set[int] = set()
+        # Transient failures in a row of each still undecided subtype.
+        self._transient_failures: dict[int, int] = {}
 
     def reset(self) -> None:
         """Forget every probe decision and reply (the dialect changed)."""
         self.last_frames.clear()
         self.last_ok_at.clear()
         self._requested.clear()
+        self._transient_failures.clear()
         self._capabilities.reset_probes()
 
     def probe_state(self, spec: OptionalProbe) -> ProbeState:
@@ -173,7 +183,24 @@ class OptionalProbeRunner:
         except AuthError:
             raise
         except ApiError as err:
-            if probe.supported is None:
+            failures = self._transient_failures.get(subtype, 0) + 1
+            if (
+                probe.supported is None
+                and getattr(err, "transient", False) is True
+                and failures < TRANSIENT_PROBE_LIMIT
+            ):
+                self._transient_failures[subtype] = failures
+                _LOGGER.debug(
+                    "Optional subtype 0x%02X %s transient error before any reply "
+                    "(%d/%d, retrying next poll): %s",
+                    subtype,
+                    label,
+                    failures,
+                    TRANSIENT_PROBE_LIMIT,
+                    err,
+                )
+            elif probe.supported is None:
+                self._transient_failures.pop(subtype, None)
                 probe.mark_unsupported(str(err))
                 _LOGGER.info(
                     "Optional subtype 0x%02X %s not supported (%s); "
@@ -197,6 +224,7 @@ class OptionalProbeRunner:
         else:
             if isinstance(body, (bytes, bytearray)) and len(body) >= min_len:
                 probe.mark_supported()
+                self._transient_failures.pop(subtype, None)
                 raw = bytes(body)
                 if spec.sanitize is not None:
                     # Before storage: the reply can hold the unit serial.

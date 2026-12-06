@@ -171,3 +171,70 @@ async def test_a_dialect_without_probes_gives_an_empty_round() -> None:
     )
     assert client.calls == []
     assert round_ == ProbeRound(raw_frames={0x01: b"\x01"}, outcomes={}, reused=frozenset())
+
+
+async def test_a_transient_link_error_before_any_reply_does_not_disable() -> None:
+    """A LAN glitch on the first probe is not a rejection (fork, local mode).
+
+    Errors marked ``transient`` (LocalLinkError) leave the probe undecided
+    and it is asked again next poll; only repeated failures disable it.
+    """
+    from custom_components.iletcomfort.local import LocalLinkError
+
+    runner, capabilities = _runner()
+    client = _ok_client()
+    client.replies["atw_unit_params"] = LocalLinkError("timed out")
+    await _run(runner, client, template=True)
+    assert capabilities.probe("atw_unit_params").supported is None
+
+    client.replies["atw_unit_params"] = _frame("0x10")
+    client.calls.clear()
+    round_ = await _run(runner, client, template=True)
+    assert "atw_unit_params" in client.calls
+    assert capabilities.probe("atw_unit_params").supported is True
+    assert 0x10 in round_.raw_frames
+
+
+async def test_repeated_transient_link_errors_disable_the_probe() -> None:
+    from custom_components.iletcomfort.local import LocalLinkError
+    from custom_components.iletcomfort.probe_runner import TRANSIENT_PROBE_LIMIT
+
+    runner, capabilities = _runner()
+    client = _ok_client()
+    client.replies["atw_unit_params"] = LocalLinkError("no matching reply")
+    for _ in range(TRANSIENT_PROBE_LIMIT - 1):
+        await _run(runner, client, template=True)
+        assert capabilities.probe("atw_unit_params").supported is None
+    await _run(runner, client, template=True)
+    assert capabilities.probe("atw_unit_params").supported is False
+
+
+async def test_reset_clears_the_transient_count() -> None:
+    from custom_components.iletcomfort.local import LocalLinkError
+    from custom_components.iletcomfort.probe_runner import TRANSIENT_PROBE_LIMIT
+
+    runner, capabilities = _runner()
+    client = _ok_client()
+    client.replies["atw_hmi_params"] = LocalLinkError("timed out")
+    for _ in range(TRANSIENT_PROBE_LIMIT - 1):
+        await _run(runner, client, template=True)
+    # A dialect change (reset) starts the count again.
+    runner.reset()
+    for _ in range(TRANSIENT_PROBE_LIMIT - 1):
+        await _run(runner, client, template=True)
+    assert capabilities.probe("atw_hmi_params").supported is None
+
+
+async def test_a_rejection_after_transient_errors_disables_at_once() -> None:
+    from custom_components.iletcomfort.local import LocalLinkError
+
+    runner, capabilities = _runner()
+    client = _ok_client()
+    client.replies["atw_unit_params"] = LocalLinkError("timed out")
+    client.replies["atw_hmi_params"] = LocalLinkError("timed out")
+    await _run(runner, client, template=True)
+    client.replies["atw_unit_params"] = ApiError("code=1214")
+    await _run(runner, client, template=True)
+    assert capabilities.probe("atw_unit_params").supported is False
+    # The count is per subtype: 0x0A has failed only twice and stays undecided.
+    assert capabilities.probe("atw_hmi_params").supported is None
