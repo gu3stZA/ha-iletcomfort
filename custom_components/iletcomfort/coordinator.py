@@ -903,6 +903,9 @@ class ILetComfortCoordinator(DataUpdateCoordinator[HeatPumpState | None]):
         if (
             self._energy_latest_disabled
             or not self.health_machine.policy.allows_background_polling
+            # Fork: LAN mode keeps the account idle (no login war with the
+            # phone app), so it never polls cloud energy.
+            or self.is_local
         ):
             return None
         meta = self.appliance_meta

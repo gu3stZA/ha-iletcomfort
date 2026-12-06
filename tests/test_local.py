@@ -511,3 +511,15 @@ async def test_async_send_hex_command_round_trips_hex(hass: HomeAssistant):
     assert reply == LAN_STATUS.hex()
     with pytest.raises(ApiError):
         await transport.async_send_hex_command("zz")
+
+
+async def test_local_mode_never_polls_cloud_energy(hass: HomeAssistant):
+    """LAN mode keeps the account idle: no cloud energy-latest poll."""
+    entry = _entry(LOCAL_OPTIONS)
+    entry.add_to_hass(hass)
+    coord = ILetComfortCoordinator(hass, entry)
+    coord.appliance_meta = {"sn": "0000C3TESTSERIAL"}
+    coord.session.async_run_authenticated_coro = AsyncMock(
+        side_effect=AssertionError("cloud energy polled in local mode")
+    )
+    assert await coord._async_poll_energy_latest() is None

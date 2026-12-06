@@ -28,6 +28,7 @@ from .protocols.atw import (
     ATW_SILENT_FULL_LEN,
     ATW_SILENT_SUBTYPE,
 )
+from .protocols.redact import redact_frame_hex_for_log
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -168,13 +169,17 @@ class LocalTransport:
                     for attempt in range(1, SEND_ATTEMPTS + 1):
                         _LOGGER.debug(
                             "Local send to %s (attempt %d): %s",
-                            self._host, attempt, frame.hex(),
+                            self._host, attempt,
+                            redact_frame_hex_for_log(frame.hex()),
                         )
                         responses = await self._lan.send(frame)
                         _LOGGER.debug(
                             "Local replies from %s: %s",
                             self._host,
-                            [bytes(r).hex() for r in responses],
+                            [
+                                redact_frame_hex_for_log(bytes(r).hex())
+                                for r in responses
+                            ],
                         )
                         reply = select_response(frame, responses)
                         if reply is not None:
@@ -195,7 +200,7 @@ class LocalTransport:
                 ) from err
         raise ApiError(
             f"Local command to {self._host} got no matching reply for "
-            f"{frame.hex()}"
+            f"{redact_frame_hex_for_log(frame.hex())}"
         )
 
     async def _async_connect(self) -> None:
