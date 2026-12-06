@@ -523,3 +523,22 @@ async def test_local_mode_never_polls_cloud_energy(hass: HomeAssistant):
         side_effect=AssertionError("cloud energy polled in local mode")
     )
     assert await coord._async_poll_energy_latest() is None
+
+
+async def test_transport_failures_raise_transient_local_link_error() -> None:
+    from custom_components.iletcomfort.local import LocalLinkError
+
+    transport = LocalTransport(
+        MagicMock(), "192.0.2.1", 6444, 1, "00", "00", timeout=0.2
+    )
+    with patch.object(
+        transport, "_async_connect", AsyncMock(side_effect=OSError("refused"))
+    ):
+        with pytest.raises(LocalLinkError) as excinfo:
+            await transport.async_send(STATUS_QUERY)
+    assert isinstance(excinfo.value, ApiError)
+    assert excinfo.value.transient is True
+    # A malformed command is a caller bug, not a link problem.
+    with pytest.raises(ApiError) as bad:
+        await transport.async_send_hex_command("zz")
+    assert not isinstance(bad.value, LocalLinkError)
