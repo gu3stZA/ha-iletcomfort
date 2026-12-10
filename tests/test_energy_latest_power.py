@@ -162,8 +162,12 @@ def _make_coordinator(
     }
     client = cls.return_value
     client.access_token = "tok-1"
-    client.query_status.return_value = decode_kjrh120l_status(_kjrh_status_body())
-    client.query_sensors.return_value = ITSSensors(raw_body=bytes([0x02, 0xFE] + [0] * 97))
+    client.async_query_status = AsyncMock(
+        return_value=decode_kjrh120l_status(_kjrh_status_body())
+    )
+    client.async_query_sensors = AsyncMock(
+        return_value=ITSSensors(raw_body=bytes([0x02, 0xFE] + [0] * 97))
+    )
     return coord, client
 
 
@@ -172,11 +176,11 @@ async def test_coordinator_poll_populates_cloud_live_power_and_closes_client(
 ) -> None:
     coord, _client = _make_coordinator(hass)
     energy_client = MagicMock()
-    energy_client.get_energy_latest.return_value = SOLIUS_412_NONZERO
+    energy_client.async_get_energy_latest = AsyncMock(return_value=SOLIUS_412_NONZERO)
 
     with (
         patch(
-            "custom_components.iletcomfort.coordinator.EnergyCloudClient",
+            "custom_components.iletcomfort.energy_latest.EnergyCloudClient",
             return_value=energy_client,
         ) as energy_cls,
         patch(
@@ -186,7 +190,7 @@ async def test_coordinator_poll_populates_cloud_live_power_and_closes_client(
         state = await coord._poll()
 
     energy_cls.assert_called_once()
-    energy_client.get_energy_latest.assert_called_once_with("0000C317100003TESTSERIAL01")
+    energy_client.async_get_energy_latest.assert_called_once_with("0000C317100003TESTSERIAL01")
     assert state.instant_power_kw == 1.43
     assert state.instant_thermal_power_kw == 6.10
 
@@ -203,7 +207,7 @@ async def test_coordinator_skips_energy_latest_in_phone_app_mode(
     coord, _client = _make_coordinator(hass, phone_app=True)
     with (
         patch(
-            "custom_components.iletcomfort.coordinator.EnergyCloudClient"
+            "custom_components.iletcomfort.energy_latest.EnergyCloudClient"
         ) as energy_cls,
         patch(
             "custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()
@@ -230,13 +234,13 @@ async def test_coordinator_disables_energy_latest_for_session_on_permanent_rejec
     coord, _client = _make_coordinator(hass)
     energy_client = MagicMock()
     if isinstance(side_effect, Exception):
-        energy_client.get_energy_latest.side_effect = side_effect
+        energy_client.async_get_energy_latest = AsyncMock(side_effect=side_effect)
     else:
-        energy_client.get_energy_latest.return_value = None
+        energy_client.async_get_energy_latest = AsyncMock(return_value=None)
 
     with (
         patch(
-            "custom_components.iletcomfort.coordinator.EnergyCloudClient",
+            "custom_components.iletcomfort.energy_latest.EnergyCloudClient",
             return_value=energy_client,
         ),
         patch(
@@ -246,7 +250,7 @@ async def test_coordinator_disables_energy_latest_for_session_on_permanent_rejec
         first = await coord._poll()
         second = await coord._poll()
 
-    assert energy_client.get_energy_latest.call_count == 1
+    assert energy_client.async_get_energy_latest.call_count == 1
     assert first.instant_power_kw is None
     assert second.instant_power_kw is None
 
@@ -256,16 +260,16 @@ async def test_coordinator_retries_after_transient_error_and_reauths_on_14005(
 ) -> None:
     coord, _client = _make_coordinator(hass)
     energy_client = MagicMock()
-    energy_client.get_energy_latest.side_effect = [
+    energy_client.async_get_energy_latest = AsyncMock(side_effect=[
         SOLIUS_412_NONZERO,
         EnergyApiError("500", code=500),
         EnergyAuthError("14005", code=14005),
         SOLIUS_412_NONZERO,
-    ]
+    ])
 
     with (
         patch(
-            "custom_components.iletcomfort.coordinator.EnergyCloudClient",
+            "custom_components.iletcomfort.energy_latest.EnergyCloudClient",
             return_value=energy_client,
         ),
         patch.object(coord, "_async_login", new=AsyncMock()) as reauth,
@@ -297,8 +301,8 @@ async def test_coordinator_disables_energy_latest_for_unknown_region(
         state = await coord._poll()
 
     assert state.instant_power_kw is None
-    assert coord._energy_latest_disabled is True
-    assert coord._energy_latest_client is None
+    assert coord._energy_latest.disabled is True
+    assert coord._energy_latest.client is None
 
 
 async def test_coordinator_logs_allowlisted_energy_latest_fields_at_debug(
@@ -307,16 +311,26 @@ async def test_coordinator_logs_allowlisted_energy_latest_fields_at_debug(
     """DEBUG log includes only allowlisted DTO fields, never serials or extra keys (#129)."""
     coord, _client = _make_coordinator(hass)
     energy_client = MagicMock()
-    energy_client.get_energy_latest.return_value = {
+    energy_client.async_get_energy_latest = AsyncMock(return_value={
         "sn": "SECRET-SN-9999",
-        "electricityDTO": {"value": "0.00", "unit": "kW", "extra": "SECRET-EXTRA"},
-        "energyDTO": {"allEnergyProduce": "0.00", "energyReProduce": None, "unit": "kW"},
-    }
+        "electricityDTO": {
+            "value": "0.00",
+            "unit": "kW",
+            "statisticalTime": "2026-12-07 13:00:00",
+            "extra": "SECRET-EXTRA",
+        },
+        "energyDTO": {
+            "allEnergyProduce": "0.00",
+            "energyReProduce": None,
+            "unit": "kW",
+            "statisticalTime": None,
+        },
+    })
 
     with (
-        caplog.at_level("DEBUG", logger="custom_components.iletcomfort.coordinator"),
+        caplog.at_level("DEBUG", logger="custom_components.iletcomfort.energy_latest"),
         patch(
-            "custom_components.iletcomfort.coordinator.EnergyCloudClient",
+            "custom_components.iletcomfort.energy_latest.EnergyCloudClient",
             return_value=energy_client,
         ),
         patch(
@@ -332,5 +346,7 @@ async def test_coordinator_logs_allowlisted_energy_latest_fields_at_debug(
     assert "value='0.00'" in debug_lines[0]
     assert "allEnergyProduce='0.00'" in debug_lines[0]
     assert "unit='kW'" in debug_lines[0]
+    assert "statisticalTime='2026-12-07 13:00:00'" in debug_lines[0]
+    assert "statisticalTime=None" in debug_lines[0]
     assert "SECRET-SN-9999" not in debug_lines[0]
     assert "SECRET-EXTRA" not in debug_lines[0]

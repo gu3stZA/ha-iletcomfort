@@ -1,5 +1,75 @@
 # Changelog
 
+## [0.58.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.57.0...v0.58.0) (2026-12-09)
+
+
+### Features
+
+* **kjrh120l:** add read-only Zone 1 Active Target sensor ([#489](https://github.com/tgenov/ha-iletcomfort/issues/489)) ([#491](https://github.com/tgenov/ha-iletcomfort/issues/491)) ([c730f91](https://github.com/tgenov/ha-iletcomfort/commit/c730f91c4db634ceec144805c04eaba76c8fc002))
+
+## [0.57.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.56.3...v0.57.0) (2026-12-09)
+
+
+### Features
+
+* **kjr86t3:** add power ON/OFF and Eco/Disparo Boost TLV controls ([#485](https://github.com/tgenov/ha-iletcomfort/issues/485)) ([3a9b2cc](https://github.com/tgenov/ha-iletcomfort/commit/3a9b2cccabb14b0873aded745fff254866a33957))
+
+## [0.56.3](https://github.com/tgenov/ha-iletcomfort/compare/v0.56.2...v0.56.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **atw,aquapura:** accept empty idle schedule slots and preserve AQUAPURA restore mode ([#483](https://github.com/tgenov/ha-iletcomfort/issues/483)) ([2bf4b1f](https://github.com/tgenov/ha-iletcomfort/commit/2bf4b1f90e1c9c4e6d8124c802e539badc19d3d4))
+
+## [0.56.2](https://github.com/tgenov/ha-iletcomfort/compare/v0.56.1...v0.56.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **aquapura:** map status mode 3 to Cool and mode 2 (DHW) to Heat ([#481](https://github.com/tgenov/ha-iletcomfort/issues/481)) ([0991b46](https://github.com/tgenov/ha-iletcomfort/commit/0991b46a25d66f325530bd788d9d10392c7eaccf))
+
+## [0.56.1](https://github.com/tgenov/ha-iletcomfort/compare/v0.56.0...v0.56.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **mqtt:** log broker SUBACK rejections and pin Inventor ATS04S corpus ([#479](https://github.com/tgenov/ha-iletcomfort/issues/479)) ([b20eb20](https://github.com/tgenov/ha-iletcomfort/commit/b20eb201ad4c99976d0bce795075c72df281ea7b))
+
+## [0.56.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.55.4...v0.56.0) (2026-12-09)
+
+
+### Features
+
+* **kjrh120l:** decode 0x10 and 0x0A hardware-verified telemetry ([#131](https://github.com/tgenov/ha-iletcomfort/issues/131)) ([#477](https://github.com/tgenov/ha-iletcomfort/issues/477)) ([d4a8e3d](https://github.com/tgenov/ha-iletcomfort/commit/d4a8e3da36c599f7ff03fd6588d8e107d2af27b5))
+
+## [0.55.4](https://github.com/tgenov/ha-iletcomfort/compare/v0.55.3...v0.55.4) (2026-12-08)
+
+
+### Bug Fixes
+
+* mask the account password in config, reauth and reconfigure forms ([#473](https://github.com/tgenov/ha-iletcomfort/issues/473)) ([b3ca204](https://github.com/tgenov/ha-iletcomfort/commit/b3ca204f5e5464e3c41da3de4ba8b99df0353476))
+
+## [0.55.3](https://github.com/tgenov/ha-iletcomfort/compare/v0.55.2...v0.55.3) (2026-12-08)
+
+
+### Bug Fixes
+
+* report unknown ATW error_code on non-C3 frames and split config flow API errors ([#469](https://github.com/tgenov/ha-iletcomfort/issues/469)) ([502153d](https://github.com/tgenov/ha-iletcomfort/commit/502153dd052be804bf10999d92de55e206233060))
+
+## [0.55.2](https://github.com/tgenov/ha-iletcomfort/compare/v0.55.1...v0.55.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **compat:** import HA platform constants from top-level modules ([#138](https://github.com/tgenov/ha-iletcomfort/issues/138)) ([#460](https://github.com/tgenov/ha-iletcomfort/issues/460)) ([93fad5e](https://github.com/tgenov/ha-iletcomfort/commit/93fad5e68ab578af218cbe00e70f41356aac33ce))
+
+## [0.55.1](https://github.com/tgenov/ha-iletcomfort/compare/v0.55.0...v0.55.1) (2026-12-07)
+
+
+### Miscellaneous Chores
+
+* trigger release 0.55.1 ([#457](https://github.com/tgenov/ha-iletcomfort/issues/457)) ([79cfb10](https://github.com/tgenov/ha-iletcomfort/commit/79cfb10088b959a62153331d0e0d54ff441e3348))
+
 ## [0.55.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.54.0...v0.55.0) (2026-12-07)
 
 

@@ -217,15 +217,9 @@ def _dialect_symbols(tree: ast.Module, dialects: set[str]) -> set[str]:
 DIALECT_MODULES = {"atw", "aquapura", "kjrh120l", "kjrh120l2", "kjr86t3", "standard"}
 
 # Shared modules that still use a dialect symbol, with the exact symbols
-# allowed (#358, name-level since #360). Each entry needs a reason; a new
-# symbol fails the test, also from an allowlisted dialect module.
+# allowed (#358, name-level since #360). Upstream empties it now that ITSStatus
+# carries a generic DialectStatus instead of per-dialect sub-structs.
 DIALECT_IMPORT_ALLOWLIST: dict[str, set[str]] = {
-    "api.py": {
-        # The dialect status sub-structs on ITSStatus (typing only).
-        "protocols.atw.AtwFeatureStatus",
-        "protocols.kjrh120l.Kjrh120lStatus",
-        "protocols.kjrh120l2.Kjrh120l2Status",
-    },
     # Fork: the LAN transport matches a reply to its request the way the
     # cloud fetcher does, including the short ATW 0x05 reply to a 0x07 ECO
     # query, so it needs the same subtype numbers and lengths.
@@ -572,4 +566,116 @@ def test_protocols_have_no_ha_or_io_imports() -> None:
             )
     assert not violations, (
         "protocols/ must remain 100% pure sans-I/O:\n" + "\n".join(violations)
+    )
+
+
+def test_ha_runtime_modules_do_not_import_requests() -> None:
+    """Only low-level client modules (cloud.py, energy_cloud.py) may import requests.
+
+    The Home Assistant runtime (coordinator, config_flow, energy_sync, mqtt,
+    probe_capture, probe_runner, entity platforms) must stay native async aiohttp.
+    """
+    allowed = {"cloud.py", "energy_cloud.py"}
+    violations: list[str] = []
+    for path in sorted(PACKAGE_ROOT.rglob("*.py")):
+        if path.name in allowed:
+            continue
+        modules, _ = _imported_roots_and_names(_parse(path))
+        if "requests" in modules:
+            violations.append(str(path.relative_to(PACKAGE_ROOT)))
+    assert not violations, (
+        "HA runtime modules must use native async aiohttp, not requests:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_entity_platforms_do_not_import_platform_submodules() -> None:
+    """Import HA entity platform symbols from top-level component modules (#138).
+
+    Home Assistant splits internal platform submodules such as
+    ``homeassistant.components.binary_sensor.const`` or ``.entity`` out in newer
+    releases (2026.9+/2026.10+), which breaks integration setup with
+    ModuleNotFoundError on older supported HA versions within our hacs.json
+    floor (2025.11.0+). Top-level ``homeassistant.components.<platform>``
+    modules re-export those symbols across all supported Home Assistant releases.
+    """
+    platform_roots = {
+        f"homeassistant.components.{path.stem}" for path in ENTITY_PLATFORM_FILES
+    }
+    forbidden_submodule_names = {"const", "entity"}
+    violations: list[str] = []
+    for path in sorted(PACKAGE_ROOT.rglob("*.py")):
+        tree = _parse(path)
+        rel = path.relative_to(PACKAGE_ROOT)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if any(alias.name.startswith(f"{root}.") for root in platform_roots):
+                        violations.append(f"{rel}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if any(node.module.startswith(f"{root}.") for root in platform_roots):
+                    violations.append(f"{rel}:{node.lineno} imports from {node.module}")
+                elif node.module in platform_roots:
+                    for alias in node.names:
+                        if alias.name in forbidden_submodule_names:
+                            violations.append(
+                                f"{rel}:{node.lineno} imports {alias.name} from {node.module}"
+                            )
+    assert not violations, (
+        "Import Home Assistant entity platform symbols from top-level "
+        "homeassistant.components.<platform> instead of internal submodules:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_api_does_not_import_protocols_at_runtime() -> None:
+    """api.py must remain transport-only with zero runtime imports of protocols/."""
+    tree = _parse(PACKAGE_ROOT / "api.py")
+    violations: list[str] = []
+
+    class _RuntimeImportVisitor(ast.NodeVisitor):
+        def visit_If(self, node: ast.If) -> None:
+            is_type_checking = (
+                isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING"
+            ) or (
+                isinstance(node.test, ast.Attribute)
+                and node.test.attr == "TYPE_CHECKING"
+            )
+            if is_type_checking:
+                for stmt in node.orelse:
+                    self.visit(stmt)
+                return
+            self.generic_visit(node)
+
+        def visit_Import(self, node: ast.Import) -> None:
+            for alias in node.names:
+                if "protocols" in alias.name.split("."):
+                    violations.append(f"api.py:{node.lineno} imports {alias.name}")
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            mod = node.module or ""
+            if "protocols" in mod.split("."):
+                violations.append(f"api.py:{node.lineno} imports from {mod}")
+                return
+            for alias in node.names:
+                if alias.name == "protocols":
+                    violations.append(
+                        f"api.py:{node.lineno} imports {alias.name} from {mod or '.'}"
+                    )
+
+    _RuntimeImportVisitor().visit(tree)
+    assert not violations, (
+        "api.py must not import protocols/ at runtime (pass ReadPlan / redactor in):\n"
+        + "\n".join(violations)
+    )
+
+
+def test_protocols_base_does_not_import_dialect_modules() -> None:
+    """protocols/base.py (HeatPumpState & ProtocolAdapter) must stay dialect-agnostic."""
+    tree = _parse(PROTOCOLS_DIR / "base.py")
+    violations = sorted(_dialect_symbols(tree, DIALECT_MODULES))
+    assert not violations, (
+        "protocols/base.py must not import concrete dialect modules "
+        "(project via ProtocolAdapter.project_state -> DialectStateView):\n"
+        + "\n".join(violations)
     )

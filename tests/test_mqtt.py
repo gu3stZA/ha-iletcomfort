@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from cryptography import x509
@@ -20,7 +20,7 @@ from custom_components.iletcomfort.mqtt import (
     push_topics,
 )
 from custom_components.iletcomfort.protocols import HeatPumpState, flatten_status
-from custom_components.iletcomfort.protocols.atw import atw_features
+from custom_components.iletcomfort.protocols.atw import atw_c3_basic, atw_features
 from tests.push_helpers import push_energy, push_status
 from tests.snapshot_helpers import make_state
 
@@ -132,7 +132,8 @@ def fake_paho(monkeypatch):
             self.tls_args = None
             self.connected = False
             self.loop_started = False
-            self.on_connect = self.on_disconnect = self.on_message = None
+            self.on_connect = self.on_subscribe = None
+            self.on_disconnect = self.on_message = None
             created["client"] = self
 
         def tls_set_context(self, context):
@@ -164,6 +165,10 @@ def fake_paho(monkeypatch):
         def fire_connect(self, rc=0):
             self.connected = rc == 0
             self.on_connect(self, None, {}, rc)
+
+        def fire_subscribe(self, mid, granted_qos):
+            if self.on_subscribe is not None:
+                self.on_subscribe(self, None, mid, granted_qos)
 
         def fire_message(self, topic, payload):
             msg = MagicMock()
@@ -288,7 +293,7 @@ def test_build_tls_context_loads_the_client_certificate(tmp_path):
 
 async def test_push_client_connects_with_the_built_tls_context(hass, fake_paho):
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass, api, region="us", appliance_code="APPL1",
         on_status=lambda status: None, on_connected_change=lambda up: None,
@@ -307,7 +312,7 @@ async def test_push_client_connects_with_the_built_tls_context(hass, fake_paho):
 async def test_push_client_subscribes_to_own_topics_on_connect(hass, fake_paho):
     statuses, conn = [], []
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
 
     client = ILetComfortPushClient(
         hass, api, region="us", appliance_code="APPL1",
@@ -322,10 +327,132 @@ async def test_push_client_subscribes_to_own_topics_on_connect(hass, fake_paho):
     assert conn == [True]
 
 
+async def test_push_client_logs_subscribe_acknowledgement_and_rejection(
+    hass, fake_paho, caplog
+):
+    """Broker SUBACK codes are logged (DEBUG on grant, WARNING on rejection) without raw IDs."""
+    import logging
+
+    api = MagicMock()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
+    code = "153931629840310"
+
+    client = ILetComfortPushClient(
+        hass, api, region="eu", appliance_code=code,
+        on_status=lambda *_: None, on_connected_change=lambda *_: None,
+    )
+    await client.async_start()
+    fake = fake_paho["client"]
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.iletcomfort.mqtt"):
+        fake.fire_connect(rc=0)
+        fake.fire_subscribe(1, [0])
+
+    assert any(
+        r.levelno == logging.DEBUG and "subscription acknowledged" in r.message and "[0]" in r.message
+        for r in caplog.records
+    )
+    assert all(code not in r.message for r in caplog.records)
+
+    # Rejection (QoS 128 or paho 2.x ReasonCode with .value == 128) logs WARNING.
+    caplog.clear()
+
+    class _ReasonCode:
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.iletcomfort.mqtt"):
+        fake.fire_connect(rc=0)
+        fake.fire_subscribe(2, [_ReasonCode(128)])
+        # Unknown message ID is ignored silently.
+        fake.fire_subscribe(999, [128])
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "subscription rejected" in warnings[0].message
+    assert "[128]" in warnings[0].message
+    assert code not in warnings[0].message
+    await client.async_stop()
+
+
+async def test_push_client_logs_warning_when_subscribe_call_fails(
+    hass, fake_paho, caplog
+):
+    """A non-zero return code from paho subscribe() logs a redacted WARNING."""
+    import logging
+
+    api = MagicMock()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
+    code = "153931629840310"
+
+    client = ILetComfortPushClient(
+        hass, api, region="eu", appliance_code=code,
+        on_status=lambda *_: None, on_connected_change=lambda *_: None,
+    )
+    await client.async_start()
+    fake = fake_paho["client"]
+    fake.subscribe = lambda topic, qos=0: (4, None)  # MQTT_ERR_NO_CONN
+
+    with caplog.at_level(logging.WARNING, logger="custom_components.iletcomfort.mqtt"):
+        fake.fire_connect(rc=0)
+
+    assert any(
+        "subscribe request failed" in r.message and code not in r.message
+        for r in caplog.records
+    )
+    await client.async_stop()
+
+
+async def test_push_client_subscribe_ack_handles_reconnect_v5_and_malformed_codes(
+    hass, fake_paho, caplog
+):
+    """Reconnect clears stale mids; 5-arg MQTTv5 and malformed codes are handled safely."""
+    import logging
+
+    api = MagicMock()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
+    code = "153931629840310"
+
+    client = ILetComfortPushClient(
+        hass, api, region="eu", appliance_code=code,
+        on_status=lambda *_: None, on_connected_change=lambda *_: None,
+    )
+    await client.async_start()
+    fake = fake_paho["client"]
+
+    # First connect registers mid=1 without ack; second connect clears it and registers mid=2.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="custom_components.iletcomfort.mqtt"):
+        fake.fire_connect(rc=0)
+        fake.fire_connect(rc=0)
+        fake.fire_subscribe(1, [128])  # stale mid from previous session — ignored
+        # 5-arg MQTTv5 / paho 2.x callback with extra properties arg.
+        fake.on_subscribe(fake, None, 2, [0], {"properties": None})
+
+    assert not any(r.levelno == logging.WARNING for r in caplog.records)
+    assert any(
+        r.levelno == logging.DEBUG and "subscription acknowledged" in r.message
+        for r in caplog.records
+    )
+
+    # Empty, None, bool, and non-numeric codes all log WARNING.
+    for mid_idx, bad_codes in enumerate(([], None, [True], ["bad"]), start=3):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="custom_components.iletcomfort.mqtt"):
+            fake.fire_connect(rc=0)
+            fake.fire_subscribe(mid_idx, bad_codes)
+        assert any(
+            "subscription rejected" in r.message and code not in r.message
+            for r in caplog.records
+        )
+
+    await client.async_stop()
+
+
 async def test_push_client_delivers_decoded_status(hass, fake_paho):
     statuses = []
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
 
     client = ILetComfortPushClient(
         hass, api, region="us", appliance_code="APPL1",
@@ -347,7 +474,7 @@ async def test_push_client_debug_logs_unhandled_scoped_command_frame(
     import logging
 
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass,
         api,
@@ -388,7 +515,7 @@ async def test_push_client_masks_the_atw_0x10_serial_in_debug_log(
     )
 
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass,
         api,
@@ -424,7 +551,7 @@ async def test_push_client_masks_the_kjr86t3_serial_in_debug_log(
     from tests.test_kjr86t3 import FAKE_SERIAL, ISSUE130_TABLE_1000
 
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass,
         api,
@@ -474,7 +601,7 @@ async def test_push_client_debug_logs_handled_frames_with_retain_flag(
     import logging
 
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass,
         api,
@@ -518,7 +645,7 @@ async def test_push_frame_log_normalises_paho16_int_retain_and_comma_hex(
     import logging
 
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass,
         api,
@@ -551,7 +678,7 @@ async def test_push_frame_log_does_not_invent_a_retain_flag(hass, fake_paho, cap
     import logging
 
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass,
         api,
@@ -572,7 +699,7 @@ async def test_push_frame_log_does_not_invent_a_retain_flag(hass, fake_paho, cap
 async def test_push_client_reports_disconnect(hass, fake_paho):
     conn = []
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
 
     client = ILetComfortPushClient(
         hass, api, region="us", appliance_code="APPL1",
@@ -589,7 +716,7 @@ async def test_push_client_reports_disconnect(hass, fake_paho):
 
 async def test_push_client_stop_is_clean(hass, fake_paho):
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass, api, region="us", appliance_code="APPL1",
         on_status=lambda *_: None, on_connected_change=lambda *_: None,
@@ -605,7 +732,7 @@ async def test_push_client_removes_cert_files_on_stop(hass, fake_paho):
     import os
 
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass, api, region="us", appliance_code="APPL1",
         on_status=lambda *_: None, on_connected_change=lambda *_: None,
@@ -621,7 +748,7 @@ async def test_push_client_removes_cert_files_on_stop(hass, fake_paho):
 async def test_push_client_never_logs_key_material(hass, fake_paho, caplog):
     import logging
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass, api, region="us", appliance_code="APPL1",
         on_status=lambda *_: None, on_connected_change=lambda *_: None,
@@ -647,7 +774,7 @@ async def test_push_client_schedules_renewal_from_certificate_expiry(
         lambda _: datetime.now(UTC) + timedelta(days=30),
     )
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass, api, region="us", appliance_code="APPL1",
         on_status=lambda *_: None, on_connected_change=lambda *_: None,
@@ -671,7 +798,7 @@ async def test_failed_certificate_renewal_keeps_current_connection(
         lambda _: datetime.now(UTC) + timedelta(days=30),
     )
     api = MagicMock()
-    api.create_app_cert.side_effect = [_cert(), RuntimeError("mint failed")]
+    api.async_create_app_cert = AsyncMock(side_effect=[_cert(), RuntimeError("mint failed")])
     client = ILetComfortPushClient(
         hass, api, region="us", appliance_code="APPL1",
         on_status=lambda *_: None, on_connected_change=lambda *_: None,
@@ -702,7 +829,7 @@ async def test_successful_certificate_renewal_retires_old_transport_and_files(
         lambda _: datetime.now(UTC) + timedelta(days=30),
     )
     api = MagicMock()
-    api.create_app_cert.side_effect = [_cert(), _cert()]
+    api.async_create_app_cert = AsyncMock(side_effect=[_cert(), _cert()])
     client = ILetComfortPushClient(
         hass, api, region="us", appliance_code="APPL1",
         on_status=lambda *_: None, on_connected_change=lambda *_: None,
@@ -747,7 +874,7 @@ def test_decode_push_energy_payload_hyundai_issue129():
 async def test_push_client_dispatches_0x04_energy_callback(hass, fake_paho):
     received_energy: list[tuple[bytes, bool]] = []
     api = MagicMock()
-    api.create_app_cert.return_value = _cert()
+    api.async_create_app_cert = AsyncMock(return_value=_cert())
     client = ILetComfortPushClient(
         hass,
         api,
@@ -954,7 +1081,7 @@ def _polled_atw_snapshot(
         0x07: _corpus_frame("atw_airwell_split_silent_eco_issue139", "0x07"),
     }
     status = decode_atw_status(frames[0x01])
-    assert status.c3_basic is not None
+    assert atw_c3_basic(status) is not None
     adapter = get_adapter("171H120F")
     sensors = adapter.decode_sensors(decode_its_sensors(frames[0x02]), status)
     status, sensors = apply_atw_unit_params(frames[0x10], status, sensors)
@@ -1011,7 +1138,7 @@ async def test_atw_status_push_keeps_subtype_overlays_issue225(hass):
     before_flat = flatten_status(before_status)
     for field in _RETAINED_STATUS_FIELDS + _INSTANT_0X10_STATUS_FIELDS:
         assert before_flat[field] is not None, field
-    assert before_status.atw.silent_level == 1
+    assert atw_features(before_status).silent_level == 1
 
     push_status(coord, decode_atw_status(_ATW_STATUS_SILENT_ON))
 
@@ -1019,9 +1146,9 @@ async def test_atw_status_push_keeps_subtype_overlays_issue225(hass):
     after_flat = flatten_status(after.status)
     for field in _RETAINED_STATUS_FIELDS:
         assert after_flat[field] == before_flat[field], field
-    assert after.status.atw.silent_mode is True
-    assert after.status.atw.silent_level == 1
-    assert after.status.atw.silent_super_selected is False
+    assert atw_features(after.status).silent_mode is True
+    assert atw_features(after.status).silent_level == 1
+    assert atw_features(after.status).silent_super_selected is False
     # Live 0x10 sensor fields from the setup poll go unknown on push (#372).
     for field in _OVERLAY_SENSOR_FIELDS:
         assert getattr(after.sensors, field) is None, field
@@ -1082,8 +1209,8 @@ async def test_atw_status_push_updates_status_fields_and_keeps_overlays_issue225
     assert after.mode != before.mode
     assert after.total_kwh == before.total_kwh
     assert after.comp_total_run_hours == before.comp_total_run_hours
-    assert after.atw.silent_level == before.atw.silent_level
-    assert after.atw.eco_mode == before.atw.eco_mode
+    assert atw_features(after).silent_level == atw_features(before).silent_level
+    assert atw_features(after).eco_mode == atw_features(before).eco_mode
 
     coord._cancel_push_status_watchdog()
     await coord.async_shutdown()
@@ -1095,20 +1222,21 @@ async def test_atw_status_push_silent_off_overrides_retained_0x05_issue225(hass)
 
     coord = _atw_phone_app_coordinator(hass)
     coord.data = _polled_atw_snapshot()
-    assert coord.data.status.atw.silent_level == 1
+    assert atw_features(coord.data.status).silent_level == 1
 
     off = _with_silent_bit(_ATW_STATUS_SILENT_ON, False)
     push_status(coord, decode_atw_status(off))
     status = coord.data.status
-    assert status.c3_basic.silent_mode is False
-    assert status.atw.silent_mode is False
-    assert status.atw.silent_level == 0
-    assert status.atw.silent_super_selected is False
+    basic = atw_c3_basic(status)
+    assert basic is not None and basic.silent_mode is False
+    assert atw_features(status).silent_mode is False
+    assert atw_features(status).silent_level == 0
+    assert atw_features(status).silent_super_selected is False
 
     # Turned back on in the app: the retained 0x05 level applies again.
     push_status(coord, decode_atw_status(_ATW_STATUS_SILENT_ON))
-    assert coord.data.status.atw.silent_mode is True
-    assert coord.data.status.atw.silent_level == 1
+    assert atw_features(coord.data.status).silent_mode is True
+    assert atw_features(coord.data.status).silent_level == 1
 
     coord._cancel_push_status_watchdog()
     await coord.async_shutdown()
@@ -1122,15 +1250,15 @@ async def test_atw_status_push_silent_off_keeps_super_selected_issue225(hass):
     super_on[1] = 0x09  # on + Super Silent
     coord = _atw_phone_app_coordinator(hass)
     coord.data = _polled_atw_snapshot(silent_frame=bytes(super_on))
-    assert coord.data.status.atw.silent_level == 2
+    assert atw_features(coord.data.status).silent_level == 2
 
     push_status(coord,
         decode_atw_status(_with_silent_bit(_ATW_STATUS_SILENT_ON, False))
     )
     status = coord.data.status
-    assert status.atw.silent_mode is False
-    assert status.atw.silent_level == 0
-    assert status.atw.silent_super_selected is True
+    assert atw_features(status).silent_mode is False
+    assert atw_features(status).silent_level == 0
+    assert atw_features(status).silent_super_selected is True
 
     coord._cancel_push_status_watchdog()
     await coord.async_shutdown()
@@ -1152,7 +1280,7 @@ async def test_atw_status_push_silent_on_with_stale_off_0x05_falls_back_issue225
     coord.data = _polled_atw_snapshot(
         status_frame=off_status, silent_frame=bytes(silent_off)
     )
-    assert coord.data.status.atw.silent_level == 0
+    assert atw_features(coord.data.status).silent_level == 0
 
     push_status(coord, decode_atw_status(_ATW_STATUS_SILENT_ON))
     status = coord.data.status
@@ -1202,7 +1330,7 @@ async def test_atw_energy_push_keeps_subtype_overlays_issue225(hass):
     assert after.total_thermal_kwh == 32181
     assert coord.data.sensors.t4_temp == 0.0
     assert after.comp_total_run_hours == before.comp_total_run_hours
-    assert after.atw.eco_mode == before.atw.eco_mode
+    assert atw_features(after).eco_mode == atw_features(before).eco_mode
 
     coord._cancel_push_status_watchdog()
     await coord.async_shutdown()

@@ -18,14 +18,14 @@ import dataclasses
 from .adapter import BaseProtocolAdapter
 from .aquapura import AquapuraAdapter
 from .atw import AtwAdapter
-from .base import HeatPumpState, ProtocolAdapter
+from .base import DialectStateView, HeatPumpState, ProtocolAdapter
 from .codecs import build_page_query, page_reply_matches
 from .kjr86t3 import Kjr86t3Adapter
 from .kjrh120l import Kjrh120lAdapter
 from .kjrh120l2 import Kjrh120l2Adapter
 from .probes import CounterSource, OptionalProbe, OverlayContext, ProbeOutcome
 from .profile import ModelProfile, appliance_sn8, resolve_profile, sn8_from_serial
-from .read import ReadPlan, async_run_read_plan, run_read_plan
+from .read import ReadPlan
 from .snapshot import (
     build_snapshot,
     flatten_status,
@@ -160,18 +160,19 @@ def project_zone2_climate_view(
     return read_only_climate_view(view, ctx)
 
 
-def is_kjrh120l_dual_state(
+def has_dual_zone_dhw_state(
     sn8: str | None, state: HeatPumpState | None, zone1_latched: bool
 ) -> bool:
-    """Return whether a KJRH-120L unit has the dual Zone-1 capability (#192)."""
+    """Return whether the unit has the dual Zone-1 + DHW capability (#192)."""
     if state is not None:
-        return state.is_kjrh120l_dual(zone1_latched)
-    return get_adapter(sn8).is_kjrh120l_dual(None, zone1_latched)
+        return state.has_dual_zone_dhw(zone1_latched)
+    return get_adapter(sn8).has_dual_zone_dhw(None, zone1_latched)
 
 
 __all__ = [
     "AquapuraAdapter",
     "ClimateView",
+    "DialectStateView",
     "EntityCapabilities",
     "EntitySupport",
     "REMOVABLE_CAPABILITIES",
@@ -190,9 +191,7 @@ __all__ = [
     "CounterSource",
     "ProtocolAdapter",
     "ReadPlan",
-    "async_run_read_plan",
     "async_run_write_plan",
-    "run_read_plan",
     "StandardAdapter",
     "appliance_sn8",
     "build_page_query",
@@ -205,7 +204,7 @@ __all__ = [
     "WritePlan",
     "WriteRefused",
     "get_adapter",
-    "is_kjrh120l_dual_state",
+    "has_dual_zone_dhw_state",
     "all_probe_specs",
     "is_push_energy_frame",
     "merge_atw_energy_notify",

@@ -55,6 +55,7 @@ CASES: list[dict[str, Any]] = [
     case
     for path in sorted(CORPUS_DIR.glob("*.json"))
     for case in json.loads(path.read_text())
+    if "frames" in case
 ]
 CASE_IDS = [case["id"] for case in CASES]
 
@@ -119,6 +120,13 @@ EXPECTED_ALL_OK: dict[str, list[str]] = {
     "atw_kosner_water_mode_issue134": ["unit", "hmi", "silent", "eco"],
     "atw_kaisai_dual_zone_water_mode_issue151": ["unit", "hmi", "silent", "eco"],
     "atw_galmet_prima_8gt_0x10_issue118": ["unit", "hmi", "silent", "eco"],
+    "atw_hyundai_25byte_disinfection_0x04_issue129": ["unit", "hmi", "silent", "eco"],
+    "atw_mixed_idle_schedule_issue419": ["unit", "hmi", "silent", "eco"],
+    "atw_inventor_ats04s_25byte_zone1_off_gerocash": ["unit", "hmi", "silent", "eco"],
+    "atw_inventor_ats04s_25byte_zone1_on_gerocash": ["unit", "hmi", "silent", "eco"],
+    "atw_kanion_ecospar_25byte_empty_slot_schedule_mitestojanov": [
+        "unit", "hmi", "silent", "eco",
+    ],
     "standard_issue11_msc70d2n8a": [],
     "aquapura_issue12_tank_temp_in_box_bottom": [],
     "aquapura_issue12_real_capture_v060": [],
@@ -131,6 +139,7 @@ EXPECTED_ALL_OK: dict[str, list[str]] = {
     "kjrh120l_dual_snapshot_a_issue148": ["kjrh_silent"],
     "kjrh120l_dual_snapshot_b_zone1_off_issue148": [],
     "kjrh120l_dual_issue142_keramys_v0183": ["kjrh_silent"],
+    "kjrh120l_dual_inventor_0x10_0x0a_issue131": ["kjrh_silent"],
 }
 
 _SHORT = {
@@ -168,23 +177,27 @@ def _make_coordinator(
     frames = _frames(case)
     adapter = get_adapter(case_sn8)
     client = cls.return_value
-    client.query_status.return_value = adapter.decode_status(
-        decode_its_status(bytearray(frames[0x01]))
+    client.async_query_status = AsyncMock(
+        return_value=adapter.decode_status(
+            decode_its_status(bytearray(frames[0x01]))
+        )
     )
-    client.query_sensors.return_value = (
-        decode_its_sensors(bytearray(frames[0x02]))
-        if 0x02 in frames
-        else decode_its_sensors(bytearray())
+    client.async_query_sensors = AsyncMock(
+        return_value=(
+            decode_its_sensors(bytearray(frames[0x02]))
+            if 0x02 in frames
+            else decode_its_sensors(bytearray())
+        )
     )
     replies: dict[str, bytes | BaseException] = dict(REPLIES)
 
-    def _query_optional_probe(_appliance_code: str, spec: OptionalProbe) -> bytes:
+    async def _query_optional_probe(_appliance_code: str, spec: OptionalProbe) -> bytes:
         outcome = replies[spec.capability]
         if isinstance(outcome, BaseException):
             raise outcome
         return outcome
 
-    client.query_optional_probe.side_effect = _query_optional_probe
+    client.async_query_optional_probe = AsyncMock(side_effect=_query_optional_probe)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coord
     return coord, client, replies
 
@@ -192,7 +205,7 @@ def _make_coordinator(
 def _probe_calls(client: MagicMock) -> list[str]:
     return [
         _SHORT[call.args[1].capability]
-        for call in client.query_optional_probe.call_args_list
+        for call in client.async_query_optional_probe.call_args_list
         if call.args[1].capability in _SHORT
     ]
 
@@ -212,7 +225,7 @@ async def test_probe_sequence_with_every_subtype_answering(
 
     state = await _poll(coord)
     first = _probe_calls(client)
-    client.query_optional_probe.reset_mock()
+    client.async_query_optional_probe.reset_mock()
     await _poll(coord)
     second = _probe_calls(client)
 
@@ -233,7 +246,7 @@ async def test_rejected_0x10_disables_it_and_never_queries_0x0a(
 
     await _poll(coord)
     first = _probe_calls(client)
-    client.query_optional_probe.reset_mock()
+    client.async_query_optional_probe.reset_mock()
     await _poll(coord)
     second = _probe_calls(client)
 
@@ -257,7 +270,7 @@ async def test_every_probe_rejected_disables_all_for_the_session(
 
     await _poll(coord)
     first = _probe_calls(client)
-    client.query_optional_probe.reset_mock()
+    client.async_query_optional_probe.reset_mock()
     await _poll(coord)
 
     expected = EXPECTED_ALL_OK[case["id"]]
@@ -284,7 +297,7 @@ async def test_transient_error_after_support_keeps_cached_frame(
     coord.data = first
     for key in replies:
         replies[key] = ApiError("transient")
-    client.query_optional_probe.reset_mock()
+    client.async_query_optional_probe.reset_mock()
 
     second = await _poll(coord)
 
@@ -322,6 +335,7 @@ async def test_unknown_sn8_never_probes(
 EXPECTED_LATCH = {
     "kjrh120l_dual_snapshot_a_issue148": True,
     "kjrh120l_dual_issue142_keramys_v0183": True,
+    "kjrh120l_dual_inventor_0x10_0x0a_issue131": True,
 }
 
 
@@ -392,6 +406,11 @@ EXPECTED_PLACEHOLDER_FLAG: dict[str, bool | None] = {
     "atw_kosner_water_mode_issue134": True,
     "atw_kaisai_dual_zone_water_mode_issue151": True,
     "atw_galmet_prima_8gt_0x10_issue118": True,
+    "atw_hyundai_25byte_disinfection_0x04_issue129": True,
+    "atw_mixed_idle_schedule_issue419": True,
+    "atw_inventor_ats04s_25byte_zone1_off_gerocash": True,
+    "atw_inventor_ats04s_25byte_zone1_on_gerocash": True,
+    "atw_kanion_ecospar_25byte_empty_slot_schedule_mitestojanov": True,
     "standard_issue11_msc70d2n8a": None,
     "aquapura_issue12_tank_temp_in_box_bottom": None,
     "aquapura_issue12_real_capture_v060": None,
@@ -400,6 +419,7 @@ EXPECTED_PLACEHOLDER_FLAG: dict[str, bool | None] = {
     "kjrh120l_dual_snapshot_a_issue148": None,
     "kjrh120l_dual_snapshot_b_zone1_off_issue148": None,
     "kjrh120l_dual_issue142_keramys_v0183": None,
+    "kjrh120l_dual_inventor_0x10_0x0a_issue131": None,
 }
 
 
@@ -463,13 +483,13 @@ async def test_dialect_change_after_metadata_fetch_invalidates_caches(
         coord.appliance_meta = {"applianceCode": "APPL1", "sn8": after}
 
     seen: dict[str, Any] = {}
-    status = client.query_status.return_value
+    status = client.async_query_status.return_value
 
-    def _query_status(*_args: Any) -> Any:
+    async def _query_status(*_args: Any) -> Any:
         seen["data_at_query"] = coord.data
         return status
 
-    client.query_status.side_effect = _query_status
+    client.async_query_status.side_effect = _query_status
     with patch.object(coord, "_ensure_appliance_meta", new=_fetch_meta):
         await _poll(coord)
 

@@ -135,10 +135,11 @@ Model decoding is gated on the `sn8` model code (shared by all units of a model;
 
 | File | Responsibility |
 |------|----------------|
-| `cloud.py` / `api.py` | `DollinCloudClient` (v1/v2 signing, auth, `AppCert`, `call_with_stale_retry`); `ILetComfortClient`, `ITSStatus`/`ITSSensors` (with typed dialect sub-structs), legacy 0x01/0x02 decoders. |
+| `cloud.py` / `api.py` | `DollinCloudClient` (v1/v2 signing, auth, `AppCert`, `call_with_stale_retry`); pure-transport `ILetComfortClient`, `ITSStatus`/`ITSSensors` (with polymorphic `DialectStatus`), legacy 0x01/0x02 decoders. |
 | `c3_frame.py` / `c3_basic.py` | Low-level C3 framing and standard Midea C3 basic decode/SET builders (`171H120F`). |
-| `protocols/` | Pure sans-I/O dialect adapters (`standard`, `aquapura`, `atw`, `kjrh120l`, `kjr86t3`, `kjrh120l2`), `HeatPumpState` & `ProtocolAdapter` (`base.py`), `EntityCapabilities`/`ClimateView` (`views.py`), `ReadPlan`/`WritePlan`, `OptionalProbe`, `PushEnergyRules`/`EnergyLedger`, `build_snapshot` (`snapshot.py`), serial redaction (`redact.py`). |
-| `coordinator.py` | `ILetComfortCoordinator` (`DataUpdateCoordinator[HeatPumpState | None]`): polling, re-auth, cache fallback, offline Repair, write lock, `PushSupervisorHost`, optional `getEnergyLatest` live power. |
+| `protocols/` | Pure sans-I/O dialect adapters (`standard`, `aquapura`, `atw/`, `kjrh120l/`, `kjr86t3`, `kjrh120l2`), `HeatPumpState`, `DialectStateView` & `ProtocolAdapter` (`base.py`), `EntityCapabilities`/`ClimateView` (`views.py`), `ReadPlan`/`WritePlan`, `OptionalProbe`, `PushEnergyRules`/`EnergyLedger`, `build_snapshot` (`snapshot.py`), serial redaction (`redact.py`). |
+| `coordinator.py` | `ILetComfortCoordinator` (`DataUpdateCoordinator[HeatPumpState | None]`): polling, re-auth, cache fallback, offline Repair, write lock, `PushSupervisorHost`. |
+| `energy_latest.py` | `EnergyLatestPoller`: optional cloud `getEnergyLatest` live electrical/thermal kW poller, session-disable latching, and allowlisted DEBUG logging. |
 | `health.py` / `counter_source.py` | Pure acquisition & health state machine (poll streaks, push freshness, combined-mode poll/push merge, contradiction guard) and session counter-source policy (`Undecided`/`Latched`). |
 | `session.py` / `probe_runner.py` / `push_supervisor.py` | Single-flight auth/re-auth session manager; dialect optional subtype probe runner; MQTT push lifecycle, retry, Repair, outage grace, and link token. |
 | `mqtt.py` / `mqtt_credentials.py` | AWS IoT mutual-TLS MQTT client (TLS 1.2 max pin) and X.509 cert rotation/rollback. |
@@ -170,10 +171,11 @@ Model decoding is gated on the `sn8` model code (shared by all units of a model;
   in one runner via `tests.yml`) + `Validate Conventional Commits title`, and `enforce_admins=true`.
   **No direct pushes** — they're rejected. Land changes via a PR (CI auto-runs, ~30s) and merge.
 - **release-please** drives versioning from Conventional Commits on `main` (`feat:` → minor, `fix:`/
-  `docs:` → patch/none). When using the default `GITHUB_TOKEN`, its release PRs are **bot-authored,
-  so CI does not fire** on them and `enforce_admins` blocks override → **close+reopen the release PR
-  as a real user** to trigger checks, then merge (or set the `RELEASE_PLEASE_TOKEN` repo secret so
-  release PRs trigger CI automatically). Repo **auto-merge is disabled**.
+  `docs:` → patch/none). It uses the `RELEASE_PLEASE_TOKEN` repo secret so release PRs trigger CI
+  and enable `--auto --squash` merge automatically (repo auto-merge is enabled). If
+  `RELEASE_PLEASE_TOKEN` expires, workflow runs fail with 401 until rotated or removed; if unset,
+  it falls back to `GITHUB_TOKEN`, where bot-authored release PRs do not trigger CI → close+reopen
+  the release PR as a real user to trigger checks, then merge.
 - **Release gate:** normal pushes to `main` run `release-please` immediately to open/update the
   release PR (PR checks already passed). Release commits (`chore(main): release ...`) run
   `validate.yml` (`hassfest` + `HACS`, `workflow_call`, read-only token) through `release-please.yml`

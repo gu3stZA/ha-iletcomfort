@@ -42,8 +42,8 @@ def _cloud_coordinator(hass: HomeAssistant):
 async def test_one_failing_stream_serves_cache_within_the_grace_period(hass: HomeAssistant):
     coord, client = _cloud_coordinator(hass)
     coord.data = make_state(ITSStatus(mode=1), ITSSensors(), sn8=coord.sn8)
-    client.query_status.return_value = ITSStatus(mode=1)
-    client.query_sensors.side_effect = ApiError("down")
+    client.async_query_status = AsyncMock(return_value=ITSStatus(mode=1))
+    client.async_query_sensors = AsyncMock(side_effect=ApiError("down"))
     coord._sensors_ok_at = time.monotonic() - 60
     with patch("custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()):
         state = await coord._async_update_data()
@@ -55,8 +55,8 @@ async def test_one_failing_stream_goes_unavailable_after_the_grace_period(hass: 
     be presented as current forever."""
     coord, client = _cloud_coordinator(hass)
     coord.data = make_state(ITSStatus(mode=1), ITSSensors(), sn8=coord.sn8)
-    client.query_status.return_value = ITSStatus(mode=1)
-    client.query_sensors.side_effect = ApiError("down")
+    client.async_query_status = AsyncMock(return_value=ITSStatus(mode=1))
+    client.async_query_sensors = AsyncMock(side_effect=ApiError("down"))
     coord._sensors_ok_at = time.monotonic() - STALE_AFTER_SECONDS - 1
     with (
         patch("custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()),
@@ -69,8 +69,8 @@ async def test_stream_recovers_when_it_reports_again(hass: HomeAssistant):
     coord, client = _cloud_coordinator(hass)
     coord.data = make_state(ITSStatus(mode=1), ITSSensors(), sn8=coord.sn8)
     coord._sensors_ok_at = time.monotonic() - STALE_AFTER_SECONDS - 1
-    client.query_status.return_value = ITSStatus(mode=1)
-    client.query_sensors.return_value = ITSSensors()
+    client.async_query_status = AsyncMock(return_value=ITSStatus(mode=1))
+    client.async_query_sensors = AsyncMock(return_value=ITSSensors())
     with patch("custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()):
         await coord._async_update_data()
     assert coord.stale_streams() == []
