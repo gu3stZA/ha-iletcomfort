@@ -144,7 +144,7 @@ async def test_retained_atw_subtype_is_reused_only_within_the_grace_period(hass:
 
     class _Client:
         def __getattr__(self, _name):
-            def fetcher(*_args):
+            async def fetcher(*_args):
                 calls["n"] += 1
                 if calls["n"] == 1:
                     return good
