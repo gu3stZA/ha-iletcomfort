@@ -15,15 +15,15 @@ rest, so the coordinator never names a dialect subtype:
   reusable subtype that this poll did not ask for;
 - the subtypes asked for in the current poll, for the probe outcomes.
 
-No Home Assistant import: blocking client calls run through ``run_blocking``
-(``hass.async_add_executor_job`` in the coordinator).
+No Home Assistant import: client calls run asynchronously over the injected
+``aiohttp`` client.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,8 +32,6 @@ from .capabilities import DeviceCapabilities, ProbeState
 from .protocols import OptionalProbe, ProbeOutcome, ProtocolAdapter
 
 _LOGGER = logging.getLogger(__name__)
-
-RunBlocking = Callable[..., Awaitable[Any]]
 
 # Failures in a row, each marked ``transient``, before an undecided probe is
 # disabled for the session. A subtype the unit never answers over the LAN
@@ -65,11 +63,9 @@ class OptionalProbeRunner:
         self,
         capabilities: DeviceCapabilities,
         *,
-        run_blocking: RunBlocking,
         max_age: float | None = None,
     ) -> None:
         self._capabilities = capabilities
-        self._run_blocking = run_blocking
         # A retained reply older than ``max_age`` seconds is no longer reused:
         # its values go unknown until the subtype answers again. None keeps
         # retained replies indefinitely.
@@ -174,12 +170,7 @@ class OptionalProbeRunner:
         if not probe.should_probe:
             return None
         try:
-            if getattr(client, "uses_async_transport", False) is True:
-                body = await client.async_query_optional_probe(appliance_code, spec)
-            else:
-                body = await self._run_blocking(
-                    client.query_optional_probe, appliance_code, spec
-                )
+            body = await client.async_query_optional_probe(appliance_code, spec)
         except AuthError:
             raise
         except ApiError as err:

@@ -11,7 +11,6 @@ import threading
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-import requests
 from homeassistant.components.climate import HVACMode
 from homeassistant.components.water_heater import STATE_HEAT_PUMP
 from homeassistant.const import (
@@ -79,7 +78,12 @@ from custom_components.iletcomfort.protocols import (
     get_adapter,
     run_write_plan,
 )
-from custom_components.iletcomfort.protocols.atw import atw_features, decode_atw_status
+from custom_components.iletcomfort.protocols.atw import (
+    atw_c3_basic,
+    atw_dialect_status,
+    atw_features,
+    decode_atw_status,
+)
 from custom_components.iletcomfort.protocols.profile import AQUAPURA_SN8, ATW_SN8
 from custom_components.iletcomfort.select import ILetComfortMuteSelect
 from custom_components.iletcomfort.switch import (
@@ -241,7 +245,7 @@ def test_decode_auto_mode_and_refuses_zone_writes():
     assert basic.error_code == 0x45
 
     status = decode_atw_status(body)
-    assert status.c3_basic is not None
+    assert atw_c3_basic(status) is not None
     assert status.error_code == 0x45
     assert status.mode == STATUS_MODE_COOL
     assert status.mode_name == "Cool"
@@ -276,7 +280,8 @@ def test_issue124_heating_shows_heat_not_off():
     status = decode_atw_status(ROTENSO_ISSUE124_HEATING)
     assert status.mode == STATUS_MODE_HEAT
     assert status.mode_name == "Heat"
-    assert status.c3_basic is not None and status.c3_basic.zone1_power
+    basic = atw_c3_basic(status)
+    assert basic is not None and basic.zone1_power
     assert status.t5s_def == 40.0
 
 
@@ -300,8 +305,9 @@ def test_rotenso_powered_zone_in_cooling_mode_is_cool_not_heat():
 def test_italtherm_room_mode_decodes_heat_power_cool_and_room_target():
     """Italtherm [2]=0x07 (room-temp mode) reads Zone-1 power and room target body[9]/2."""
     status = decode_atw_status(ITALTHERM_STATE2)
-    assert status.c3_basic is not None and status.c3_basic.zone1_power
-    assert not status.c3_basic.zone1_water_temp
+    basic = atw_c3_basic(status)
+    assert basic is not None and basic.zone1_power
+    assert not basic.zone1_water_temp
     assert status.mode == STATUS_MODE_HEAT and status.mode_name == "Heat"
     assert status.t5s_def == 29.0
     assert status.comp_running is None
@@ -342,6 +348,7 @@ def _coordinator(
     entry.add_to_hass(hass)
     with patch("custom_components.iletcomfort.coordinator.ILetComfortClient"):
         coordinator = ILetComfortCoordinator(hass, entry)
+    coordinator.client.async_send_hex_command = AsyncMock()  # type: ignore[method-assign]
     coordinator.appliance_meta = {"sn8": sn8} if sn8 else None
     if frame is not None:
         coordinator.data = make_state(decode_atw_status(frame), ITSSensors(), sn8=sn8)
@@ -803,12 +810,12 @@ async def test_c3_write_requires_opt_in(hass: HomeAssistant):
     coordinator = _control_coordinator(hass, enabled=False)
     with pytest.raises(HomeAssistantError, match="not enabled"):
         await coordinator.async_send_command(SetDhwTargetCommand(54))
-    coordinator.client.send_hex_command.assert_not_called()  # type: ignore[attr-defined]
+    coordinator.client.async_send_hex_command.assert_not_called()  # type: ignore[attr-defined]
 
 
 async def test_c3_write_reads_fresh_then_sets_and_refreshes(hass: HomeAssistant):
     coordinator = _control_coordinator(hass)
-    send = coordinator.client.send_hex_command  # type: ignore[attr-defined]
+    send = coordinator.client.async_send_hex_command  # type: ignore[attr-defined]
     send.side_effect = [ROTENSO_BASELINE, ROTENSO_DHW_ON]
     await coordinator.async_send_command(SetDhwTargetCommand(54))
     assert send.call_args_list == [
@@ -820,7 +827,7 @@ async def test_c3_write_reads_fresh_then_sets_and_refreshes(hass: HomeAssistant)
 
 async def test_c3_feature_write_reauths_once_and_rereads(hass: HomeAssistant):
     coordinator = _control_coordinator(hass)
-    send = coordinator.client.send_hex_command  # type: ignore[attr-defined]
+    send = coordinator.client.async_send_hex_command  # type: ignore[attr-defined]
     eco_reply = "aa,10,c3,00,00,00,00,00,00,03,07,00,08,00,13,00,00"
     send.side_effect = [AuthError("evicted"), eco_reply, "ack"]
     await coordinator.async_send_command(SetEcoModeCommand(enabled=True))
@@ -838,7 +845,7 @@ async def test_c3_write_blocked_in_phone_app_mode(hass: HomeAssistant):
     coordinator._operation_mode = OPERATION_MODE_PHONE_APP
     with pytest.raises(HomeAssistantError, match="HA primary"):
         await coordinator.async_send_command(SetZonePowerCommand(zone=1, on=True))
-    coordinator.client.send_hex_command.assert_not_called()  # type: ignore[attr-defined]
+    coordinator.client.async_send_hex_command.assert_not_called()  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(
@@ -847,12 +854,12 @@ async def test_c3_write_blocked_in_phone_app_mode(hass: HomeAssistant):
         ApiError("code=1214"),
         ValueError("out of range"),
         UnsupportedC3Write("cool"),
-        requests.Timeout("timeout"),
+        TimeoutError("timeout"),
     ],
 )
 async def test_c3_write_errors_surface_in_ha(hass: HomeAssistant, error):
     coordinator = _control_coordinator(hass)
-    coordinator.client.send_hex_command.side_effect = error  # type: ignore[attr-defined]
+    coordinator.client.async_send_hex_command.side_effect = error  # type: ignore[attr-defined]
     with pytest.raises(HomeAssistantError, match="Heat pump command failed"):
         await coordinator.async_send_command(SetDhwTargetCommand(54))
     coordinator.async_request_refresh.assert_not_awaited()  # type: ignore[attr-defined]
@@ -873,7 +880,7 @@ async def test_c3_refusals_after_fresh_read_surface_in_ha(
     hass: HomeAssistant, reply, command
 ):
     coordinator = _control_coordinator(hass)
-    send = coordinator.client.send_hex_command  # type: ignore[attr-defined]
+    send = coordinator.client.async_send_hex_command  # type: ignore[attr-defined]
     send.return_value = reply
     with pytest.raises(HomeAssistantError, match="Heat pump command failed"):
         await coordinator.async_send_command(command)
@@ -884,7 +891,7 @@ async def test_c3_refusals_after_fresh_read_surface_in_ha(
 async def test_legacy_write_uses_the_shared_write_path(hass: HomeAssistant):
     coordinator = _control_coordinator(hass)
     coordinator.appliance_meta = None  # STANDARD: legacy ITS SET
-    coordinator.client.send_hex_command.side_effect = ApiError("code=1214")  # type: ignore[attr-defined]
+    coordinator.client.async_send_hex_command.side_effect = ApiError("code=1214")  # type: ignore[attr-defined]
     with pytest.raises(HomeAssistantError, match="Heat pump command failed"):
         await coordinator.async_send_command(SetTargetTemperatureCommand(40))
     coordinator.async_request_refresh.assert_not_awaited()  # type: ignore[attr-defined]
@@ -927,11 +934,15 @@ class _FakeDevice:
         return reply
 
 
+    async def async_send_hex_command(self, _code: str, command_hex: str) -> str:
+        return self.send_hex_command(_code, command_hex)
+
+
 async def test_overlapping_c3_writes_keep_both_changes(hass: HomeAssistant):
     coordinator = _control_coordinator(hass)
     device = _FakeDevice()
     client = ILetComfortClient()
-    client.send_hex_command = device.send_hex_command  # type: ignore[method-assign]
+    client.async_send_hex_command = device.async_send_hex_command  # type: ignore[method-assign]
     coordinator.client = client
 
     await asyncio.gather(
@@ -1001,14 +1012,14 @@ async def test_climate_heat_request_on_cooling_unit_switches_to_heat_and_clamps(
     coordinator = _control_coordinator(hass)
     coordinator.data = make_state(decode_atw_status(_cooling(_body(ROTENSO_BASELINE))), coordinator.data.sensors, sn8=ATW_SN8)
     client = ILetComfortClient()
-    client.send_hex_command = MagicMock(  # type: ignore[method-assign]
+    client.async_send_hex_command = AsyncMock(  # type: ignore[method-assign]
         side_effect=[ROTENSO_COOLING_REPLY, "aa,0b,c3,00,00,00,00,00,00,02,01,00"]
     )
     coordinator.client = client
 
     await ILetComfortClimate(coordinator).async_set_hvac_mode(HVACMode.HEAT)
-    assert client.send_hex_command.call_count == 2
-    sent_frame = bytes.fromhex(client.send_hex_command.call_args_list[1].args[1])
+    assert client.async_send_hex_command.call_count == 2
+    sent_frame = bytes.fromhex(client.async_send_hex_command.call_args_list[1].args[1])
     assert sent_frame[11] & 0x01 == 0x01  # zone1_power ON
     assert sent_frame[12] == C3_MODE_HEAT  # switched Cool -> Heat
 
@@ -1032,7 +1043,7 @@ async def test_climate_room_mode_set_temperature_writes_room_target(
         + ",".join(f"{b:02x}" for b in body)
         + ",00"
     )
-    client.send_hex_command = MagicMock(  # type: ignore[method-assign]
+    client.async_send_hex_command = AsyncMock(  # type: ignore[method-assign]
         side_effect=[reply, "aa,0b,c3,00,00,00,00,00,00,02,01,00"]
     )
     coordinator.client = client
@@ -1040,8 +1051,8 @@ async def test_climate_room_mode_set_temperature_writes_room_target(
     await ILetComfortClimate(coordinator).async_set_temperature(
         **{ATTR_TEMPERATURE: 22.5}
     )
-    assert client.send_hex_command.call_count == 2
-    sent = bytes.fromhex(client.send_hex_command.call_args_list[1].args[1])
+    assert client.async_send_hex_command.call_count == 2
+    sent = bytes.fromhex(client.async_send_hex_command.call_args_list[1].args[1])
     assert sent[9] == 0x02  # MSG_SET
     assert sent[16] == 45  # 22.5 * 2
 
@@ -1060,7 +1071,7 @@ async def test_climate_without_opt_in_shows_read_only_c3_basic_state(
     with pytest.raises(HomeAssistantError, match="disabled by default"):
         await climate.async_set_hvac_mode(HVACMode.HEAT)
     coordinator.async_execute_plan.assert_not_awaited()
-    coordinator.client.send_hex_command.assert_not_called()  # type: ignore[attr-defined]
+    coordinator.client.async_send_hex_command.assert_not_called()  # type: ignore[attr-defined]
 
 
 async def test_water_heater_writes_only_with_opt_in(hass: HomeAssistant):
@@ -1143,8 +1154,17 @@ async def test_switches(hass: HomeAssistant):
         lambda state: state.eco_enabled,
     )
     assert eco.is_on is False
-    coordinator.data.status.atw = dataclasses.replace(
-        atw_features(coordinator.data.status), eco_mode=True
+    coordinator.data = dataclasses.replace(
+        coordinator.data,
+        status=dataclasses.replace(
+            coordinator.data.status,
+            dialect_status=dataclasses.replace(
+                atw_dialect_status(coordinator.data.status),
+                features=dataclasses.replace(
+                    atw_features(coordinator.data.status), eco_mode=True
+                ),
+            ),
+        ),
     )
     assert eco.is_on is True
 

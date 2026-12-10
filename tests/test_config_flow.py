@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
-import requests
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.selector import TextSelector, TextSelectorType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.iletcomfort.api import ApiError, AuthError
@@ -143,20 +144,15 @@ async def test_auth_error_maps_to_invalid_auth(hass: HomeAssistant):
 @pytest.mark.parametrize(
     "exc",
     [
-        requests.exceptions.ConnectionError("connection refused"),
-        requests.exceptions.Timeout("timed out"),
-        requests.exceptions.RequestException("generic transport failure"),
+        aiohttp.ClientConnectionError("connection refused"),
+        TimeoutError("timed out"),
+        aiohttp.ClientError("generic transport failure"),
     ],
 )
 async def test_network_errors_map_to_cannot_connect(
     hass: HomeAssistant, exc: Exception
 ):
-    """requests.exceptions.* from the client must produce 'cannot_connect'.
-
-    Before the fix, the flow caught built-in ConnectionError/TimeoutError
-    which never matched requests.exceptions.* — real network failures fell
-    through to the 'unknown' branch.
-    """
+    """aiohttp/TimeoutError transport failures from the client must produce 'cannot_connect'."""
     patcher, _, _ = _patch_client(login_side_effect=exc)
     with patcher:
         result = await hass.config_entries.flow.async_init(
@@ -174,8 +170,8 @@ async def test_network_errors_map_to_cannot_connect(
     assert result["errors"] == {"base": "cannot_connect"}
 
 
-async def test_api_error_maps_to_cannot_connect(hass: HomeAssistant):
-    """Non-auth API errors (e.g. signature failed) → cannot_connect."""
+async def test_api_error_maps_to_api_error(hass: HomeAssistant):
+    """Non-auth API errors (e.g. signature failed) → api_error, not cannot_connect."""
     patcher, _, _ = _patch_client(
         login_side_effect=ApiError("code=3301, msg=Signature Failed")
     )
@@ -192,7 +188,7 @@ async def test_api_error_maps_to_cannot_connect(hass: HomeAssistant):
             },
         )
 
-    assert result["errors"] == {"base": "cannot_connect"}
+    assert result["errors"] == {"base": "api_error"}
 
 
 async def test_discovery_request_exception_maps_to_cannot_connect(
@@ -202,7 +198,7 @@ async def test_discovery_request_exception_maps_to_cannot_connect(
     patcher, _, mock_instance = _patch_client()
     # Override discovery to raise after login succeeds.
     mock_instance.list_appliances.side_effect = (
-        requests.exceptions.ConnectionError("transient")
+        aiohttp.ClientConnectionError("transient")
     )
     with patcher:
         result = await hass.config_entries.flow.async_init(
@@ -221,8 +217,8 @@ async def test_discovery_request_exception_maps_to_cannot_connect(
     assert result["errors"] == {"base": "cannot_connect"}
 
 
-async def test_discovery_api_error_maps_to_cannot_connect(hass: HomeAssistant):
-    """Login OK but list_appliances raises ApiError → cannot_connect."""
+async def test_discovery_api_error_maps_to_api_error(hass: HomeAssistant):
+    """Login OK but list_appliances raises ApiError → api_error, not cannot_connect."""
     patcher, _, mock_instance = _patch_client()
     mock_instance.list_appliances.side_effect = ApiError(
         "code=1214, msg=Unsupported"
@@ -241,7 +237,7 @@ async def test_discovery_api_error_maps_to_cannot_connect(hass: HomeAssistant):
         )
 
     assert result["step_id"] == "user"
-    assert result["errors"] == {"base": "cannot_connect"}
+    assert result["errors"] == {"base": "api_error"}
 
 
 async def test_empty_appliance_list_shows_no_devices(hass: HomeAssistant):
@@ -675,3 +671,42 @@ async def test_reconfigure_flow_aborts_on_unique_id_mismatch(hass: HomeAssistant
 
     assert result["type"] == data_entry_flow.FlowResultType.ABORT
     assert result["reason"] == "unique_id_mismatch"
+
+
+def _assert_password_field_is_masked(result) -> None:
+    """The password field must render as a masked password input (HACS review)."""
+    fields = {str(k.schema): v for k, v in result["data_schema"].schema.items()}
+    password = fields[CONF_PASSWORD]
+    assert isinstance(password, TextSelector)
+    assert password.config["type"] == TextSelectorType.PASSWORD
+
+
+async def test_password_field_is_masked_in_user_reauth_and_reconfigure(
+    hass: HomeAssistant,
+):
+    """User, reauth and reconfigure forms all mask the account password."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    _assert_password_field_is_masked(result)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=f"{EMAIL}:APPL1",
+        data={
+            CONF_EMAIL: EMAIL,
+            CONF_PASSWORD: PASSWORD,
+            CONF_APPLIANCE_CODE: "APPL1",
+            CONF_REGION: REGION_US,
+        },
+        version=2,
+    )
+    entry.add_to_hass(hass)
+
+    result = await entry.start_reauth_flow(hass)
+    assert result["step_id"] == "reauth_confirm"
+    _assert_password_field_is_masked(result)
+
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["step_id"] == "reconfigure"
+    _assert_password_field_is_masked(result)

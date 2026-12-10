@@ -22,7 +22,10 @@ from custom_components.iletcomfort.protocols import (
     get_adapter,
 )
 from custom_components.iletcomfort.protocols.atw import decode_atw_status
-from custom_components.iletcomfort.protocols.kjrh120l import decode_kjrh120l_status
+from custom_components.iletcomfort.protocols.kjrh120l import (
+    decode_kjrh120l_status,
+    kjrh120l_status,
+)
 from custom_components.iletcomfort.protocols.views import (
     ATW_CONTROL_DISABLED,
     FAN_ONLY_TEMPERATURE_REFUSED,
@@ -101,10 +104,42 @@ def test_legacy_mode_selects_bounds(mode, hvac_mode, bounds):
 )
 def test_aquapura_status_modes(mode, hvac_mode):
     # AQUAPURA reports Cool as 3 and DHW as 2 (ITS pool unit 2026-12-07:
-    # cooling with compressor running read back as status mode 3).
+    # cooling with compressor running read back as status mode 3; reported by gu3stZA).
     view = _view(AQUAPURA_SN8, ITSStatus(mode=mode, t5s_def=28.0))
 
     assert view.hvac_mode == hvac_mode
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_set_mode"),
+    [(0, None), (1, 1), (2, 2), (3, 3), (4, 4), (5, None)],
+)
+def test_aquapura_restore_set_mode_preserves_cool_and_dhw(mode, expected_set_mode):
+    """AQUAPURA power-on restore preserves Cool (3) and DHW (2) instead of mis-mapping via ITS."""
+    adapter = get_adapter(AQUAPURA_SN8)
+    assert adapter.restore_set_mode(ITSStatus(mode=mode)) == expected_set_mode
+
+
+def test_atw_schedule_placeholder_accepts_empty_idle_slot_and_rejects_zero_active_slot():
+    """Empty idle slots (03 00 00 00 00 00) are valid, but active slots still require val > 0."""
+    from custom_components.iletcomfort.protocols.atw.decode import (
+        atw_sensors_are_placeholder,
+    )
+
+    kanion = bytes.fromhex(
+        "02 00 03 29 14 1e 14 32 05 28 05 00 0a 00 "
+        "03 23 00 00 00 00 03 23 00 00 00 00 "
+        "03 00 00 00 00 00 03 00 00 00 00 00"
+    )
+    assert atw_sensors_are_placeholder(kanion) is True
+
+    # Active slot (08:00-10:00) with val=0 is still rejected as non-schedule.
+    bad_active = bytes.fromhex(
+        "02 00 03 00 08 00 0a 00 05 28 05 00 0a 00 "
+        "03 23 00 00 00 00 03 23 00 00 00 00 "
+        "03 00 00 00 00 00 03 00 00 00 00 00"
+    )
+    assert atw_sensors_are_placeholder(bad_active) is False
 
 
 def test_legacy_fan_only_hides_target_and_refuses_temperature():
@@ -157,7 +192,7 @@ def test_kjrh120l_dual_view_is_a_read_only_zone1_card(body, ctx):
     assert not view.supports_target_temperature
     assert not view.supports_turn_on_off
     # The Zone 1 setpoint, even while Zone 1 is off (snapshot B).
-    assert view.target_temperature == status.kjrh120l.zone1_setpoint
+    assert view.target_temperature == kjrh120l_status(status).zone1_setpoint
 
 
 def test_kjrh120l_latched_without_status_is_read_only():

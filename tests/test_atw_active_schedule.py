@@ -148,8 +148,11 @@ def test_75_byte_active_schedule_variants_are_placeholders(
         ("second_block_bad_tag", _with(NORDIS_75_BYTE_SCHEDULE, 39, 0x04)),
         # Idle 0x05 slot in the second block (idle slots are 02/03 only).
         ("second_block_idle_05", _with(NORDIS_75_BYTE_SCHEDULE, 45, 0x05)),
-        # Slot temperature 0 in the second block.
-        ("second_block_zero_temp", _with(NORDIS_75_BYTE_SCHEDULE, 40, 0x00)),
+        # Active slot with temperature 0 (empty idle 03 00 00 00 00 00 is valid,
+        # e.g. Kanion Ecospar 171H120F, but an active slot must have val > 0).
+        ("first_block_active_zero_temp", _with(NORDIS_75_BYTE_SCHEDULE, 3, 0x00)),
+        # Out-of-range slot temperature (> 0x50) in the second block.
+        ("second_block_temp_over_max", _with(NORDIS_75_BYTE_SCHEDULE, 40, 0x51)),
         # Enable mask above the 6-slot range.
         ("mask_out_of_range", _with(NORDIS_75_BYTE_SCHEDULE, 1, 0x40)),
         # A third distinct idle header in the second block.
@@ -226,7 +229,7 @@ def _corpus_0x02_frames() -> list[tuple[str, bytes, bool]]:
     frames = []
     for path in sorted(CORPUS_DIR.glob("*.json")):
         for case in json.loads(path.read_text(encoding="utf-8")):
-            raw = case["frames"].get("0x02")
+            raw = case.get("frames", {}).get("0x02")
             if raw is not None:
                 expected = case.get("expected_atw_0x02_placeholder") is True
                 frames.append((case["id"], _bytes(raw), expected))

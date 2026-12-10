@@ -85,7 +85,8 @@ the entities unavailable rather than starting periodic account polling. Select
 
 **Polling and push together (`sn8 171H120F` only).** In **HA is the primary
 client** mode, the option **Also receive MQTT push** adds the push-only values to
-the normal polling: see [section 7](#7-ha-primary-mode-with-mqtt-push-171h120f).
+the normal polling: see [section 7](#7-ha-primary-mode-with-mqtt-push-171h120f)
+and the canonical reference in [COMBINED_MODE.md](COMBINED_MODE.md).
 It does not stop the login war: with one shared account, the app still loses its
 session at the next HA poll.
 
@@ -306,9 +307,8 @@ the upgrade.
 
 ## 8. Energy history import
 
-This section is about the **Import energy history** option. For a description
-of the import, refer to the
-[README](../README.md#energy-history-import).
+This section is about the **Import energy history** option. For a full user
+guide, refer to [ENERGY_HISTORY.md](ENERGY_HISTORY.md).
 
 ### Repair issue: "Energy service refused the request signature"
 
@@ -360,7 +360,7 @@ continues at the next restart or reload. Refer to
 ### Check the energy history sensors
 
 First look at the **Energy history status** sensor on the heat pump device
-(refer to [See the state of the import](../README.md#see-the-state-of-the-import)).
+(refer to [See the state of the import](ENERGY_HISTORY.md#see-the-state-of-the-import)).
 Its state and its `last_error_kind`, `last_error_code` and `reason` attributes
 answer most questions. **Energy history last success** shows when the last good
 run ended. For more detail, read the diagnostics.
@@ -492,3 +492,21 @@ disable Home Assistant. You can run everything remotely from **Settings → Tool
 > **Note for phone app coexistence mode:** Only `snapshot` is allowed in phone app
 > mode; cloud-query modes (`pages`, `subtypes`, `energy_temp_profile`) are blocked so
 > Home Assistant never disturbs the mobile app session.
+
+---
+
+## Local Modbus option when `171H120F` cloud queries reject `0x10`
+
+Some 25-byte `171H120F` air-to-water controllers return a placeholder `0x02` frame
+and reject optional `0x10` / `0x0A` cloud queries with `code=1214`. On those units:
+
+- Enabling **Also receive MQTT push** in **HA is the primary client** mode still
+  gives live outdoor temperature (`T4`), ODU voltage, heating/DHW/IBH active flags,
+  and cumulative electrical/thermal energy counters via unsolicited `0x04` push frames.
+- If you also want local water inlet/outlet, compressor frequency, pressure, or flow
+  registers that the Dollin cloud does not expose for your controller, many Midea
+  M-Thermal split wired controllers (`171H120F` family) provide a local **RS-485
+  Modbus RTU** bus on the wired controller's `H1`/`H2` terminals (typically 9600 8N1)
+  that can be read with Home Assistant's built-in Modbus integration or ESPHome.
+  Always check your exact wired-controller manual and isolate mains power before
+  connecting any RS-485 adapter (do not guess from terminal labels on the main PCB).

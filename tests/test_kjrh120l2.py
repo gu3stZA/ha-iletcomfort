@@ -61,6 +61,7 @@ from custom_components.iletcomfort.protocols.kjrh120l2 import (
     decode_kjrh120l2_sensors,
     decode_kjrh120l2_status,
     kjrh120l2_page_matches,
+    kjrh120l2_status,
     parse_kjrh120l2_page_reply,
     verify_kjrh120l2_write,
 )
@@ -178,7 +179,7 @@ def test_status_decode_heating() -> None:
     # 0x2010 has no compressor signal: unknown until the 0x2F10 overlay.
     assert status.comp_running is None
     assert status.comp_frq is None
-    page = status.kjrh120l2
+    page = kjrh120l2_status(status)
     assert page is not None
     assert page.zone1_power is True
     assert page.run_mode == 3
@@ -198,9 +199,9 @@ def test_status_decode_zone1_off() -> None:
     status = decode_kjrh120l2_status(CONFIG_OFF, ENERGY)
     assert status.mode == 0
     assert status.mode_name == "Off"
-    assert status.kjrh120l2 is not None
-    assert status.kjrh120l2.zone1_power is False
-    assert status.kjrh120l2.zone1_target == 65.0
+    assert status.dialect_status is not None
+    assert kjrh120l2_status(status).zone1_power is False
+    assert kjrh120l2_status(status).zone1_target == 65.0
 
 
 @pytest.mark.parametrize(
@@ -270,11 +271,12 @@ def test_unused_temperature_marker_stays_unknown() -> None:
 def test_client_queries_route_to_page_reads() -> None:
     client = _client()
     replies = _replies()
+    adapter = get_adapter(KJRH120L2_SN8)
     with patch.object(
         client, "send_hex_command", side_effect=lambda _code, cmd: replies[cmd]
     ) as send:
-        status = client.query_status("APPL1", sn8=KJRH120L2_SN8)
-        sensors = client.query_sensors("APPL1", sn8=KJRH120L2_SN8)
+        status = client.query_status("APPL1", adapter.plan_status_read())
+        sensors = client.query_sensors("APPL1", adapter.plan_sensors_read())
     assert status.raw_body == CONFIG
     assert status.total_kwh == 3342.0
     assert sensors.raw_body == TELEMETRY
@@ -286,13 +288,20 @@ def test_client_queries_route_to_page_reads() -> None:
     ]
 
 
-@pytest.mark.parametrize("method", ["query_status", "query_sensors"])
-def test_echoed_page_query_raises(method: str) -> None:
+@pytest.mark.parametrize(
+    ("method", "plan_method"),
+    [
+        ("query_status", "plan_status_read"),
+        ("query_sensors", "plan_sensors_read"),
+    ],
+)
+def test_echoed_page_query_raises(method: str, plan_method: str) -> None:
     client = _client()
+    plan = getattr(get_adapter(KJRH120L2_SN8), plan_method)()
     with patch.object(client, "send_hex_command", return_value=ECHO), pytest.raises(
         ApiError
     ):
-        getattr(client, method)("APPL1", sn8=KJRH120L2_SN8)
+        getattr(client, method)("APPL1", plan)
 
 
 def test_page_mismatch_error_does_not_contain_the_reply() -> None:
@@ -324,11 +333,11 @@ def test_echoed_energy_page_keeps_configuration() -> None:
     with patch.object(
         client, "send_hex_command", side_effect=lambda _code, cmd: replies[cmd]
     ):
-        status = client.query_status("APPL1", sn8=KJRH120L2_SN8)
+        status = client.query_status("APPL1", get_adapter(KJRH120L2_SN8).plan_status_read())
     assert status.mode_name == "Heat"
-    assert status.kjrh120l2 is not None
-    assert status.kjrh120l2.zone1_target == 65.0
-    assert status.kjrh120l2.energy_page is None
+    assert status.dialect_status is not None
+    assert kjrh120l2_status(status).zone1_target == 65.0
+    assert kjrh120l2_status(status).energy_page is None
     assert status.total_kwh is None
     assert status.total_thermal_kwh is None
 
@@ -666,8 +675,12 @@ async def test_setup_exposes_read_only_page_entities(hass) -> None:
         client.list_appliances.return_value = [
             {"applianceCode": "APPL1", "sn8": KJRH120L2_SN8}
         ]
-        client.query_status.return_value = decode_kjrh120l2_status(CONFIG, ENERGY)
-        client.query_sensors.return_value = decode_kjrh120l2_sensors(TELEMETRY)
+        client.async_query_status = AsyncMock(
+            return_value=decode_kjrh120l2_status(CONFIG, ENERGY)
+        )
+        client.async_query_sensors = AsyncMock(
+            return_value=decode_kjrh120l2_sensors(TELEMETRY)
+        )
         entry = MockConfigEntry(
             domain=DOMAIN,
             unique_id="user@example.com:APPL1",
@@ -696,7 +709,7 @@ async def test_setup_exposes_read_only_page_entities(hass) -> None:
         coordinator = hass.data[DOMAIN][entry.entry_id]
         assert coordinator.data.compressor_frequency == 47
         assert coordinator.data.raw_frames == {0x01: CONFIG}
-        client.send_hex_command.assert_not_called()
+        client.async_send_hex_command.assert_not_called()
 
         diagnostics = await async_get_config_entry_diagnostics(hass, entry)
         payload = json.loads(json.dumps(diagnostics))
@@ -730,10 +743,14 @@ async def test_climate_service_sends_validated_target_write(hass) -> None:
         client.list_appliances.return_value = [
             {"applianceCode": "APPL1", "sn8": KJRH120L2_SN8}
         ]
-        client.query_status.return_value = decode_kjrh120l2_status(CONFIG, ENERGY)
-        client.query_sensors.return_value = decode_kjrh120l2_sensors(TELEMETRY)
+        client.async_query_status = AsyncMock(
+            return_value=decode_kjrh120l2_status(CONFIG, ENERGY)
+        )
+        client.async_query_sensors = AsyncMock(
+            return_value=decode_kjrh120l2_sensors(TELEMETRY)
+        )
         client.query_hex_command.return_value = PAGE_2010_HEATING
-        client.send_hex_command.return_value = WRITE_REPLY_TARGET_63
+        client.async_send_hex_command = AsyncMock(return_value=WRITE_REPLY_TARGET_63)
         entry = MockConfigEntry(
             domain=DOMAIN,
             unique_id="user@example.com:APPL1",
@@ -757,7 +774,7 @@ async def test_climate_service_sends_validated_target_write(hass) -> None:
             {"entity_id": climate_id, "temperature": 63},
             blocking=True,
         )
-        sent = [call.args for call in client.send_hex_command.call_args_list]
+        sent = [call.args for call in client.async_send_hex_command.call_args_list]
         assert sent == [
             ("APPL1", build_kjrh120l2_page_query(KJRH120L2_PAGE_CONFIG)),
             ("APPL1", WRITE_ZONE1_TARGET_63_HEX),
@@ -839,7 +856,7 @@ def test_paired_capture_target_and_outlet_match_the_controller() -> None:
     state = _paired_state(
         PAIRED_TARGET65_2010, PAIRED_TARGET65_2F10, PAIRED_TARGET65_2F12
     )
-    page = state.status.kjrh120l2
+    page = kjrh120l2_status(state.status)
     assert page is not None
     # Controller photo, 2 s apart: Zona1 65.0 °C target, 58.1 °C outlet, -2 °C.
     assert page.zone1_power is True
@@ -867,7 +884,7 @@ def test_paired_capture_zone1_off_while_the_compressor_runs_down() -> None:
     state = _paired_state(
         PAIRED_ZONE1_OFF_2010, PAIRED_ZONE1_OFF_2F10, PAIRED_ZONE1_OFF_2F12
     )
-    page = state.status.kjrh120l2
+    page = kjrh120l2_status(state.status)
     assert page is not None
     # Zone 1 power went from on (18:10:15) to off; decoded, no controller field.
     assert page.zone1_power is False
@@ -893,6 +910,7 @@ def test_lua_audit_auto_mode_5_and_sentinels() -> None:
     """Verify IduMode Auto=5, 0x7FFF temp limit sentinel, and 0xFF u8 sentinel."""
     from custom_components.iletcomfort.protocols.kjrh120l2 import (
         apply_kjrh120l2_telemetry,
+        kjrh120l2_status,
     )
     # Auto mode is 5 (IduMode), not 1 (wind).
     auto_cfg = bytearray(CONFIG)
@@ -905,17 +923,17 @@ def test_lua_audit_auto_mode_5_and_sentinels() -> None:
     unused_limit = bytearray(CONFIG)
     unused_limit[43:45] = b"\x7f\xff"  # zone1_heat_max
     unused_status = decode_kjrh120l2_status(bytes(unused_limit), ENERGY)
-    assert unused_status.kjrh120l2 is not None
-    assert unused_status.kjrh120l2.zone1_heat_max is None
+    assert unused_status.dialect_status is not None
+    assert kjrh120l2_status(unused_status).zone1_heat_max is None
 
     # U8 invalid sentinel (0xFF) decodes as None for power, dhw_capable, and comp_frq.
     inv_cfg = bytearray(CONFIG)
     inv_cfg[10] = 0xFF  # zone1_power
     inv_cfg[30] = 0xFF  # dhw_capable
     inv_status = decode_kjrh120l2_status(bytes(inv_cfg), ENERGY)
-    assert inv_status.kjrh120l2 is not None
-    assert inv_status.kjrh120l2.zone1_power is None
-    assert inv_status.kjrh120l2.dhw_capable is None
+    assert inv_status.dialect_status is not None
+    assert kjrh120l2_status(inv_status).zone1_power is None
+    assert kjrh120l2_status(inv_status).dhw_capable is None
 
     inv_telem = bytearray(TELEMETRY)
     inv_telem[10] = 0xFF  # comp_frq

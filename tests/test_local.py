@@ -42,6 +42,7 @@ from custom_components.iletcomfort.const import (
 )
 from custom_components.iletcomfort.coordinator import ILetComfortCoordinator
 from custom_components.iletcomfort.local import LocalTransport, select_response
+from custom_components.iletcomfort.protocols import get_adapter
 
 # Real frames captured over the LAN from a 14.5 kW ITS pool heat pump
 # (sn8 171000AU) while heating: mode Heat, setpoint 40 C, compressor 83 Hz,
@@ -254,7 +255,9 @@ def test_client_routes_hex_commands_to_local_transport():
     client.local_transport = MagicMock()
     client.local_transport.send_hex_command.return_value = LAN_STATUS.hex()
 
-    status = client.query_status(str(DEVICE_ID), "171000AU")
+    status = client.query_status(
+        str(DEVICE_ID), get_adapter("171000AU").plan_status_read()
+    )
 
     client.local_transport.send_hex_command.assert_called_once_with(
         STATUS_QUERY.hex()
@@ -522,7 +525,15 @@ async def test_local_mode_never_polls_cloud_energy(hass: HomeAssistant):
     coord.session.async_run_authenticated_coro = AsyncMock(
         side_effect=AssertionError("cloud energy polled in local mode")
     )
-    assert await coord._async_poll_energy_latest() is None
+    assert coord.cloud_energy_poll_allowed is False
+    assert (
+        await coord._energy_latest.async_poll(
+            region=coord._region,
+            sn="0000C3TESTSERIAL",
+            allows_background_polling=coord.cloud_energy_poll_allowed,
+        )
+        is None
+    )
 
 
 async def test_transport_failures_raise_transient_local_link_error() -> None:

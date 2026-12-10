@@ -95,6 +95,18 @@
   2026-12-03 and 2026-12-04 (and the 2026-12-02 6-minute power dip) left `Heating Active` ON, IBH
   OFF, and emitted no new `0x04` push while the outdoor fan stopped and the compressor kept running,
   confirming neither `0x01` nor `0x04` carries a defrost flag on `171H120F`.
+  An on-site scheduled DHW disinfection trace on #129 (2026-12-07, v0.55.0, 10:12–14:35 CET) also
+  confirmed that when disinfection starts at 12:00 (with IBH + DHW active on the controller), **no
+  bit in `0x01`, `0x02`, `0x05`, or `0x07` changes** except `0x01` `body[22]` (`dhw_tank_temp`
+  climbing from 14 °C to 65 °C); `0x01` `body[1]` stays `0x01` throughout, and no event-driven `0x04`
+  arrived at 12:00 — HA only received `body[1]=0x14` (`0x04` DHW + `0x10` IBH, corpus case
+  `atw_hyundai_25byte_disinfection_0x04_issue129`) on the `13:00:11` top-of-hour `0x04` push (~1 h
+  lag), then `0x00` at `14:13:43` when disinfection ended. The same trace independently confirmed
+  `0x01` `body[23]=0x45` (69 = panel `E8`, water flow fault) on both MQTT push (`14:21:28`) and
+  poll (`14:22:28`), clearing to `0x00` at `14:26:30` / `14:26:40`, and showed all 250/250
+  `getEnergyLatest` responses returning literal `'0.00'` kW (`electricity.value`,
+  `allEnergyProduce`, `energyReProduce`) during heating, defrost, disinfection, and IBH — confirming
+  the zeros originate upstream in the cloud on this `171H120F` unit (which rejects `0x10`).
   `body[11..14]` copy the status setpoints (Zone-1, Zone-2, DHW, room ×2).
   `apply_atw_energy_notify` sets `ibh_running` from `0x10` and
   `ITSStatus.atw.{operation_flags,dhw_active,tbh_running}`. TBH is decoded for diagnostics only
@@ -313,7 +325,9 @@ Status `raw_body` (0-indexed; STANDARD misreads this 25-byte frame):
   in Galmet's 75-byte shape with non-zero group payloads that read like `hh,00,hh,00` time slots — the
   app's live water/outdoor values appear nowhere in it. `atw_sensors_are_placeholder` therefore matches
   the structure: `02,00`, then only `03,<c>,x,x,x,x` groups sharing one `c` (≥ 6 groups, at most a
-  single `00` between groups), plus the 38-byte active-schedule form (#128 Airwell Wellea M, #150
+  single `00` between groups), plus all-idle 38-byte `02,00` frames with mixed slot temperatures
+  (`#419`, corpus case `atw_mixed_idle_schedule_issue419`, confirmed on v0.55.0 with `0x10` rejected
+  `code=1214` and `0x05`/`0x07` supported), plus the 38-byte active-schedule form (#128 Airwell Wellea M, #150
   Sinclair MSH-100IB-3/9) with a 6-bit enable mask in `body[1]` and six `[03|05, temp, sh, sm, eh, em]`
   slots carrying valid `HH:MM` clock bytes and uniform `03,<c>` idle slots. The active-schedule
   form also comes as **75 bytes** (#120 NØRDIS, `02,05,…`): `02` then two blocks of
@@ -935,4 +949,71 @@ that the broker replays on subscribe, or a late duplicate from the cloud, is the
 confirmed. Since #334 a retained frame cannot lower a counter in use (§3, "Retained `0x04` counter
 guard"); that is the only counter guard. Do not add a guard for live frames until a log line shows a
 live late duplicate.
+
+---
+
+### Dollin SDK v2.1 signing & LAN key provisioning
+
+Extracted directly from `-[MSNetWorkManager getMideaOpenHMacSignStrWithDic:api:]` (`0x0cca88`) in the
+unencrypted (`cryptid 0`) `MSmartSDK.framework` shipped inside `iLetComfort` iOS v1.7.3 (`com.btri.OEMPlus`):
+
+```python
+key = hashlib.sha256(access_token.encode("utf-8")).digest()[:16]  # first 16 raw bytes
+message = f"POST{api_path}{json_body}".encode("utf-8")
+signature = base64.b64encode(hmac.new(key, message, hashlib.sha256).digest()).decode("ascii")
+```
+
+- **Why static-key guesses failed (`iletcomfort-cli` `API_FINDINGS.md` §2.4):** the v2.1 HMAC key is
+  **per-session**, not a static app constant (`clientSecret`/`appSecret`/`encryptKey`). `MSmartSDK`
+  takes `MSMiddleInterface.shareInstance.middleConfig.accessToken` (or `""` if nil), hashes it with
+  SHA-256, truncates the lowercase hex digest to 32 hex chars, decodes to 16 raw bytes, and computes
+  `base64(HMAC-SHA256(key, "POST" + api_path + json_body))` for the `Signature` header (`SignatureVersion: 2.1`).
+- **Complete `/v2/open/sdk/*` endpoint inventory in `MSmartSDK.framework`:**
+  - `/v2/open/sdk/appliance/privateKey` — returns account-wide `msmartAP` and `msmartBLE` keys (used
+    for Wi-Fi AP / BLE onboarding, **not** per-device Midea V3 LAN `token`/`key`).
+  - `/v2/open/sdk/appliance/transparent/send`
+  - `/v2/open/sdk/device/sn/apExists`
+  - `/v2/open/sdk/product/encrptedLuaGet`
+- **No Dollin V3 LAN `getToken` or V4 TLS cert endpoint:** auditing all endpoints and symbols across
+  `MSmartSDK`, `OEMPlus_iOS`, and `OEMPlusDataKit` confirms there is no `/v1/iot/secure/getToken`,
+  no `8370` Midea V3 framing, and no `/cert/pki/applyCertByP10`. (`/midea/open/business/v1/token`
+  returns a cloud `accessToken` + `adsDomain`/`adsId`, and `/midea/open/sdk/v2/appliance/verification`
+  returns a BLE pairing `verificationCode`.) Even with v2.1 signing solved, Dollin cannot provision
+  per-device Midea V3 LAN `token`/`key` pairs.
+
+---
+
+### iOS Weex command routing & `mg_iot/encode` / `mg_iot/decode` contract
+
+Extracted from the unencrypted (`cryptid 0`) `OEMPlusDataKit.framework` shipped inside `iLetComfort`
+iOS v1.7.3 (`com.btri.OEMPlus`):
+
+- **Only `control/hexadecimal` (and `appliance/control`) are used by device plugins:**
+  `OEMPluginRemoteAPI` exposes only `deviceControl` (`/midea/open/business/v1/appliance/control`) and
+  `deviceControlHex` (`/midea/open/business/v1/appliance/control/hexadecimal`). The vendored
+  `OEMBluetooth` SDK wrapper contains `OEMDeviceManager.fullQuery` (`/appliance/fullQuery`),
+  `controlByJSON` (`/appliance/control/json`), `queryB5` (`/appliance/asyncQueryB5`), and
+  `/appliance/status`, but none of them have callers in `WXEventModule`, `OEMPluginRemoteAPI`,
+  `OEMProductRemoteAPI`, or `OEMPlusUIKit`.
+- **Weex `luaQuery` / `luaControl` pipeline (`WXEventModule.swift`, `0x20e584..0x219684`):**
+  Even semantic Lua plugin calls still route through `control/hexadecimal`:
+  1. `operateLuaJSONQueryOrControl` → `jsonToHex` → `getIotEncode` (`POST /api/mibp-connector-mo-parser/mibp/sys/mg_iot/encode`)
+  2. `cmdLuaControl` → `deviceControlHex` (`POST /midea/open/business/v1/appliance/control/hexadecimal`)
+  3. `getIotDecode` (`POST /api/mibp-connector-mo-parser/mibp/sys/mg_iot/decode`)
+  Accordingly, `code=1214` on our standard C3 query (`0x01`/`0x02`/`0x10`) is not solved by switching
+  to a hidden `fullQuery` or `appliance/status` endpoint — the plugin for that `sn8` sends a different
+  C3 hex frame over `control/hexadecimal`.
+- **`mg_iot/encode` & `mg_iot/decode` wire contract (`OEMProductRemoteAPI`, `0x17ff3c..0x1805c8`):**
+  - **Host & headers:** Regional `ibuildinghvac` / `mideaibp` host (same as `energy_cloud.py`) with
+    Dollin v1 app-key signed headers (`appId`, `accessToken`, `random` in `YYYYMMddHHmmss…`, `sign`,
+    `registerRegion`).
+  - **`POST /api/mibp-connector-mo-parser/mibp/sys/mg_iot/encode`:**
+    - Request body: `{"deviceinfo": {...}, "<command>": {...}}` (plus optional `"status": {...}` when
+      current state is supplied for read-modify-write control encoding).
+    - Response (`JSONToHexEncodeModel`): `{"code": 0, "data": "<hex string>"}`.
+  - **`POST /api/mibp-connector-mo-parser/mibp/sys/mg_iot/decode`:**
+    - Request body: `{"deviceinfo": {...}, "msg": {"data": "<hex string>"}}`.
+    - Response (`HexToJSONDecodeModel`): `{"code": 0, "data": {"status": {...}}}`.
+
+
 
