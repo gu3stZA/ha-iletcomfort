@@ -64,7 +64,11 @@ jobs:
           # Freeze transitive resolution to the 2025.11 release window (--no-config
           # ignores pyproject.toml's HA 2026.10 pillow>=13.0.0 override) so newer
           # upstream breaks (e.g. pycares 5.x vs aiodns) do not break old HA.
-          uv pip install --no-config --exclude-newer 2025-12-01 "pytest-homeassistant-custom-component==0.13.297"
+          # Fork: LAN mode needs msmart-ng (manifest requirement); test_local.py
+          # and test_audit_fixes.py import msmart.lan.
+          uv pip install --no-config --exclude-newer 2025-12-01 \
+            "pytest-homeassistant-custom-component==0.13.297" \
+            "msmart-ng>=2025.1.0"
 
       - name: Run pytest against HA 2025.11
         env:
