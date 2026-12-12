@@ -6,6 +6,7 @@ import dataclasses
 from typing import Any
 
 from ..api import (
+    MODE_HEAT,
     MODE_OFF,
     TEMP_RANGES,
     ApiError,
@@ -76,6 +77,48 @@ def _aquapura_temp_bounds(body: bytes) -> tuple[float, float] | None:
     t_min = body[5] - TEMP_OFFSET
     if 0 < t_min < t_max <= 90:
         return float(t_min), float(t_max)
+    return None
+
+
+# Status/SET modes that run the unit (1 Heat, 2 DHW, 3 Cool, 4 Water Pump).
+_AQUAPURA_ACTIVE_MODES = (1, 2, 3, 4)
+
+
+def _mode_family(mode: int) -> int:
+    """Treat DHW (2) as Heat (1): both are heating setpoints with one range."""
+    return MODE_HEAT if mode == 2 else mode
+
+
+def _aquapura_bounds_for_mode(
+    body: bytes, set_mode: int | None
+) -> tuple[float, float] | None:
+    """Live bounds that apply to ``set_mode``, or None to use the mode's defaults.
+
+    The unit reports t5sMin/t5sMax (body[4..5]) for the mode it is running in,
+    and keeps reporting the last active mode's limits while it is off. A pool
+    unit last run in Cool therefore reports 12-30 °C while off, which would
+    refuse a 32 °C heating target set before the schedule switches it to Heat.
+
+    * Unit active, ``set_mode`` unset/Off or the same mode: the live bounds.
+    * Unit active, another mode requested: None (the live bounds are the old
+      mode's), so the caller falls back to that mode's default range.
+    * Unit off: the live bounds widened by ``set_mode``'s default range, since
+      the next mode the unit runs in is not known yet.
+    """
+    live = _aquapura_temp_bounds(body)
+    if live is None:
+        return None
+    raw_mode = body[2]
+    if raw_mode == MODE_OFF:
+        low, high = default_climate_temp_bounds(set_mode)
+        return min(live[0], low), max(live[1], high)
+    if (
+        set_mode is None
+        or set_mode == MODE_OFF
+        or raw_mode not in _AQUAPURA_ACTIVE_MODES
+        or _mode_family(set_mode) == _mode_family(raw_mode)
+    ):
+        return live
     return None
 
 
@@ -181,7 +224,7 @@ def encode_aquapura_set(
         eff_mute_level = 0x00 if mute == 1 else 0x01
 
     if temperature is not None and eff_mode != MODE_OFF:
-        bounds = _aquapura_temp_bounds(status_body)
+        bounds = _aquapura_bounds_for_mode(status_body, eff_mode)
         if bounds is not None:
             temp_min, temp_max = int(bounds[0]), int(bounds[1])
         elif eff_mode in TEMP_RANGES:
@@ -300,9 +343,9 @@ class AquapuraAdapter(BaseProtocolAdapter):
         self, status: ITSStatus | None, set_mode: int | None
     ) -> tuple[float, float]:
         if status is not None:
-            live = _aquapura_temp_bounds(status.raw_body)
-            if live is not None:
-                return live
+            bounds = _aquapura_bounds_for_mode(status.raw_body, set_mode)
+            if bounds is not None:
+                return bounds
         return default_climate_temp_bounds(set_mode)
 
     def entity_capabilities(

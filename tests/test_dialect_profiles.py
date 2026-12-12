@@ -1226,3 +1226,79 @@ def test_kjrh120l_mode_change_refuses_uncaptured_destination_mode():
 
     with pytest.raises(ValueError):
         kjrh120l_mode_change_setpoint(decode_kjrh120l_status(KJRH120L_SNAPSHOT_A), 1)
+
+
+# Pool unit (171000AU) status 2026-12-12, off after a day in Cool: body[2]=0x00
+# (Off), body[3]=0x41 (setpoint 30), body[4]=0x41 (t5sMax 30), body[5]=0x2f
+# (t5sMin 12). The unit keeps reporting the Cool limits while off.
+_POOL_OFF_AFTER_COOL = bytes.fromhex(
+    "01010041412f3f370f23372528c0000000232d3f37002337003f0000000000000000"
+    "000001e005fa05fa000000000206000000"
+)
+
+
+def _pool_status(mode: int, setpoint: int = 30):
+    body = bytearray(_POOL_OFF_AFTER_COOL)
+    body[2] = mode
+    body[3] = setpoint + 35
+    adapter = get_adapter(ModelProfile.AQUAPURA)
+    return adapter, adapter.decode_status(decode_its_status(bytes(body))), bytes(body)
+
+
+def test_aquapura_off_bounds_not_limited_to_last_cool_range():
+    """Off after Cool: a heating target above the Cool max is accepted and sent."""
+    from custom_components.iletcomfort.api import MODE_COOL, MODE_HEAT
+    from custom_components.iletcomfort.commands import SetTargetTemperatureCommand
+    from custom_components.iletcomfort.protocols.views import ViewContext
+    from custom_components.iletcomfort.protocols.write import WriteContext
+
+    assert len(_POOL_OFF_AFTER_COOL) == 51
+    adapter, status, body = _pool_status(0)
+
+    view = adapter.climate_view(status, ViewContext())
+    assert view.hvac_mode == "off"
+    assert (view.min_temp, view.max_temp) == (10.0, 40.0)
+    assert adapter.climate_temp_bounds(status, MODE_HEAT) == (10.0, 40.0)
+    assert adapter.climate_temp_bounds(status, MODE_COOL) == (12.0, 40.0)
+
+    plan = adapter.plan_write(SetTargetTemperatureCommand(32), WriteContext(status=status))
+    frame = bytes.fromhex(plan.resolve(body))
+    assert frame[12] == 0x00  # stays off
+    assert frame[13] == 32 + 35  # 32 °C sent, not clamped to the old Cool max
+
+
+def test_aquapura_live_bounds_still_apply_in_the_running_mode():
+    """Running in Cool: the live 12-30 °C limits still clamp and validate."""
+    from custom_components.iletcomfort.api import MODE_COOL
+    from custom_components.iletcomfort.commands import SetTargetTemperatureCommand
+    from custom_components.iletcomfort.protocols.aquapura import encode_aquapura_set
+    from custom_components.iletcomfort.protocols.views import ViewContext
+    from custom_components.iletcomfort.protocols.write import WriteContext
+
+    adapter, status, body = _pool_status(3)  # Cool
+    view = adapter.climate_view(status, ViewContext())
+    assert view.hvac_mode == "cool"
+    assert (view.min_temp, view.max_temp) == (12.0, 30.0)
+
+    plan = adapter.plan_write(SetTargetTemperatureCommand(32), WriteContext(status=status))
+    assert bytes.fromhex(plan.resolve(body))[13] == 30 + 35  # clamped to live max
+
+    with pytest.raises(ValueError):
+        encode_aquapura_set(body, mode=MODE_COOL, temperature=32)
+
+
+def test_aquapura_switching_mode_uses_the_new_modes_range():
+    """Cool -> Heat with an explicit target uses Heat's range, not Cool's live one."""
+    from custom_components.iletcomfort.api import MODE_HEAT
+    from custom_components.iletcomfort.protocols.aquapura import encode_aquapura_set
+
+    _adapter, _status, body = _pool_status(3)  # running Cool, live 12-30
+    frame = bytes.fromhex(encode_aquapura_set(body, mode=MODE_HEAT, temperature=32))
+    assert frame[12] == MODE_HEAT
+    assert frame[13] == 32 + 35
+    with pytest.raises(ValueError):
+        encode_aquapura_set(body, mode=MODE_HEAT, temperature=41)
+
+    # Heat -> Heat keeps the live limits (DHW counts as Heat).
+    _adapter, status, body = _pool_status(2)
+    assert _adapter.climate_temp_bounds(status, MODE_HEAT) == (12.0, 30.0)
