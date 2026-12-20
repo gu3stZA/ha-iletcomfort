@@ -33,23 +33,11 @@ from custom_components.iletcomfort.api import (
     AuthError,
     ILetComfortClient,
     ITSSensors,
+    ITSStatus,
     build_c3_query,
     extract_c3_body,
     parse_hex_response,
 )
-from custom_components.iletcomfort.c3_basic import (
-    C3_MODE_COOL,
-    C3_MODE_HEAT,
-    FEATURE_ECO,
-    FEATURE_SILENT,
-    C3BasicStatus,
-    UnsupportedC3Write,
-    apply_basic_changes,
-    build_basic_set,
-    build_feature_set,
-    decode_c3_basic,
-)
-from custom_components.iletcomfort.c3_frame import build_c3_frame
 from custom_components.iletcomfort.climate import (
     ILetComfortC3Zone2Climate,
     ILetComfortClimate,
@@ -75,8 +63,8 @@ from custom_components.iletcomfort.const import (
 from custom_components.iletcomfort.coordinator import ILetComfortCoordinator
 from custom_components.iletcomfort.protocols import (
     WriteContext,
+    async_run_write_plan,
     get_adapter,
-    run_write_plan,
 )
 from custom_components.iletcomfort.protocols.atw import (
     atw_c3_basic,
@@ -84,13 +72,28 @@ from custom_components.iletcomfort.protocols.atw import (
     atw_features,
     decode_atw_status,
 )
+from custom_components.iletcomfort.protocols.atw.c3_basic import (
+    C3_MODE_COOL,
+    C3_MODE_HEAT,
+    C3BasicStatus,
+    UnsupportedC3Write,
+    apply_basic_changes,
+    build_basic_set,
+    build_feature_set,
+    decode_c3_basic,
+)
+from custom_components.iletcomfort.protocols.codecs import build_c3_frame
 from custom_components.iletcomfort.protocols.profile import AQUAPURA_SN8, ATW_SN8
-from custom_components.iletcomfort.select import ILetComfortMuteSelect
+from custom_components.iletcomfort.select import (
+    MUTE_SELECT_DESCRIPTION,
+    ILetComfortSelect,
+)
 from custom_components.iletcomfort.switch import (
-    ILetComfortC3CurveSwitch,
-    ILetComfortC3FastDhwSwitch,
-    ILetComfortC3FeatureSwitch,
-    ILetComfortC3Zone2CurveSwitch,
+    C3_CURVE_SWITCH_DESCRIPTION,
+    C3_ECO_SWITCH_DESCRIPTION,
+    C3_FAST_DHW_SWITCH_DESCRIPTION,
+    C3_SILENT_SWITCH_DESCRIPTION,
+    ILetComfortSwitch,
 )
 from custom_components.iletcomfort.water_heater import ILetComfortDhw
 from tests.snapshot_helpers import make_state
@@ -132,6 +135,15 @@ KAISAI_DUAL_ZONE = bytes.fromhex(
 def _cooling(frame: bytes) -> bytes:
     body = bytearray(frame)
     body[4] = C3_MODE_COOL
+    return bytes(body)
+
+
+def _curve_off(frame: bytes, *, zone1: bool = True, zone2: bool = True) -> bytes:
+    body = bytearray(frame)
+    if zone1:
+        body[1] &= ~0x08
+    if zone2:
+        body[1] &= ~0x10
     return bytes(body)
 
 
@@ -318,10 +330,9 @@ def test_italtherm_room_mode_decodes_heat_power_cool_and_room_target():
 
 def test_atw_c3_basic_is_gated_on_sn8():
     status = decode_atw_status(_body(ROTENSO_BASELINE))
-    assert get_adapter(ATW_SN8).c3_basic(status) is not None
-    assert get_adapter(None).c3_basic(status) is None
-    assert get_adapter(AQUAPURA_SN8).c3_basic(status) is None
-    assert get_adapter(ATW_SN8).c3_basic(None) is None
+    assert atw_c3_basic(status) is not None
+    assert atw_c3_basic(ITSStatus()) is None
+    assert atw_c3_basic(None) is None
 
 
 # ---------------------------------------------------------------------------
@@ -479,19 +490,87 @@ def _baseline() -> C3BasicStatus:
     return basic
 
 
+def _baseline_curve_off() -> C3BasicStatus:
+    basic = decode_c3_basic(_curve_off(_body(ROTENSO_BASELINE)))
+    assert basic is not None
+    return basic
+
+
 @pytest.mark.parametrize(
     ("changes", "expected"),
     [
         ({"dhw_target": 54}, SET_DHW_54),
         ({"dhw_target": 55}, SET_RESTORE),
         ({"zone1_curve": False}, SET_CURVE_OFF),
-        ({"zone1_water_target": 28}, SET_ZONE1_28),
         ({"dhw_power": True}, SET_DHW_ON),
         ({}, SET_RESTORE),
     ],
 )
 def test_basic_set_matches_hardware_validated_frames(changes, expected):
     assert build_basic_set(apply_basic_changes(_baseline(), **changes)) == expected
+
+
+def test_basic_set_zone1_target_frame_matches_hardware_capture():
+    # Raw wire encoding check preserved for the hardware-validated frame;
+    # apply_basic_changes requires the Zone-1 weather curve to be off (#555).
+    assert (
+        build_basic_set(dataclasses.replace(_baseline(), zone1_target=28))
+        == SET_ZONE1_28
+    )
+    assert build_basic_set(
+        apply_basic_changes(_baseline_curve_off(), zone1_water_target=28)
+    ) == _rotenso_set(zone1=28, flags=0x00)
+
+
+def test_water_target_refused_while_weather_curve_is_on():
+    """ATW water-target writes are refused while the zone's weather curve is on (#555)."""
+    with pytest.raises(UnsupportedC3Write, match="weather curve is on"):
+        apply_basic_changes(_baseline(), zone1_water_target=28)
+
+    # Turning the curve on in the same command also refuses a water-target write.
+    with pytest.raises(UnsupportedC3Write, match="weather curve is on"):
+        apply_basic_changes(_baseline_curve_off(), zone1_water_target=28, zone1_curve=True)
+
+    # Explicitly turning the curve off in the same command allows setting the target.
+    updated = apply_basic_changes(_baseline(), zone1_water_target=28, zone1_curve=False)
+    assert updated.zone1_curve is False
+    assert updated.zone1_target == 28
+    assert build_basic_set(updated) == _rotenso_set(zone1=28, flags=0x00)
+
+    # Dual-zone curves gate each zone independently.
+    kaisai = decode_c3_basic(KAISAI_DUAL_ZONE)
+    assert kaisai is not None
+    with pytest.raises(UnsupportedC3Write, match="weather curve is on"):
+        apply_basic_changes(kaisai, zone1_water_target=30)
+    with pytest.raises(UnsupportedC3Write, match="weather curve is on"):
+        apply_basic_changes(kaisai, zone2_water_target=27)
+
+    z1_only_off = decode_c3_basic(_curve_off(KAISAI_DUAL_ZONE, zone1=True, zone2=False))
+    assert z1_only_off is not None
+    assert apply_basic_changes(z1_only_off, zone1_water_target=30).zone1_target == 30
+    with pytest.raises(UnsupportedC3Write, match="weather curve is on"):
+        apply_basic_changes(z1_only_off, zone2_water_target=27)
+
+    z2_only_off = decode_c3_basic(_curve_off(KAISAI_DUAL_ZONE, zone1=False, zone2=True))
+    assert z2_only_off is not None
+    assert apply_basic_changes(z2_only_off, zone2_water_target=27).zone2_target == 27
+    with pytest.raises(UnsupportedC3Write, match="weather curve is on"):
+        apply_basic_changes(z2_only_off, zone2_water_target=27, zone2_curve=True)
+    with pytest.raises(UnsupportedC3Write, match="weather curve is on"):
+        apply_basic_changes(z2_only_off, zone1_water_target=30)
+
+    # Cool mode still refuses water-target writes while curve is on, while
+    # Heat <-> Cool mode switching with curves on still clamps and succeeds.
+    kaisai_cool = decode_c3_basic(_cooling(KAISAI_DUAL_ZONE))
+    assert kaisai_cool is not None
+    with pytest.raises(UnsupportedC3Write, match="weather curve is on"):
+        apply_basic_changes(kaisai_cool, zone1_water_target=18)
+    with pytest.raises(UnsupportedC3Write, match="weather curve is on"):
+        apply_basic_changes(kaisai_cool, zone2_water_target=18)
+    switched = apply_basic_changes(kaisai, zone1_power=True, mode=C3_MODE_COOL)
+    assert switched.mode == C3_MODE_COOL
+    assert switched.zone1_target == 25
+    assert switched.zone2_target == 25
 
 
 def test_zone1_power_sets_only_bit0():
@@ -522,18 +601,18 @@ def test_query_builder_is_the_shared_frame_builder(body_type, expected):
 )
 def test_out_of_range_is_rejected(changes):
     with pytest.raises(ValueError):
-        apply_basic_changes(_baseline(), **changes)
+        apply_basic_changes(_baseline_curve_off(), **changes)
 
 
 def test_zeroed_or_inverted_bounds_reject_setpoint_writes():
-    body = bytearray(_body(ROTENSO_BASELINE))
+    body = bytearray(_curve_off(_body(ROTENSO_BASELINE)))
     body[21], body[20] = 0, 0
     zeroed = decode_c3_basic(body)
     assert zeroed is not None
     with pytest.raises(ValueError):
         apply_basic_changes(zeroed, dhw_target=50)
 
-    body = bytearray(_body(ROTENSO_BASELINE))
+    body = bytearray(_curve_off(_body(ROTENSO_BASELINE)))
     body[11], body[10] = 55, 25
     inverted = decode_c3_basic(body)
     assert inverted is not None
@@ -791,7 +870,11 @@ def _run(
     body = _body(ROTENSO_BASELINE) if status_body is None else status_body
     ctx = WriteContext(status=decode_atw_status(body), c3_basic_control=opt_in)
     plan = get_adapter(sn8).plan_write(command, ctx)
-    return run_write_plan(plan, lambda command_hex: client.send_hex_command("APPL1", command_hex))
+
+    async def _send(command_hex: str) -> str:
+        return client.send_hex_command("APPL1", command_hex)
+
+    return asyncio.run(async_run_write_plan(plan, _send))
 
 
 # --- coordinator -------------------------------------------------------------
@@ -870,6 +953,8 @@ async def test_c3_write_errors_surface_in_ha(hass: HomeAssistant, error):
     [
         # Fresh read reports Auto mode: refused before any SET.
         (ROTENSO_BASELINE.replace(",a0,03,03,", ",a0,01,03,"), SetZonePowerCommand(zone=1, on=True)),
+        # Fresh read reports Zone-1 weather curve ON: refused before any SET (#555).
+        (ROTENSO_BASELINE, SetZoneTargetCommand(zone=1, temperature=28)),
         # 55 °C is inside the cached 20-60 °C range (so not clamped), but the
         # fresh read reports a 50 °C maximum: refused before any SET.
         (ROTENSO_BASELINE.replace("3c,22,3c,14", "3c,22,32,14"), SetDhwTargetCommand(55)),
@@ -906,7 +991,7 @@ class _FakeDevice:
     """
 
     def __init__(self) -> None:
-        self.body = bytearray(_body(ROTENSO_BASELINE))
+        self.body = bytearray(_curve_off(_body(ROTENSO_BASELINE)))
         self.lock = threading.Lock()
         self.reads = 0
         self.second_read = threading.Event()
@@ -958,7 +1043,11 @@ async def test_overlapping_c3_writes_keep_both_changes(hass: HomeAssistant):
 # --- entities ----------------------------------------------------------------
 
 async def test_climate_control_heat_off_and_setpoint(hass: HomeAssistant):
+    curve_off_body = _curve_off(_body(ROTENSO_BASELINE))
     coordinator = _control_coordinator(hass)
+    coordinator.data = make_state(
+        decode_atw_status(curve_off_body), coordinator.data.sensors, sn8=ATW_SN8
+    )
     coordinator.async_execute_plan = AsyncMock()  # type: ignore[method-assign]
     climate = ILetComfortClimate(coordinator)
 
@@ -972,15 +1061,76 @@ async def test_climate_control_heat_off_and_setpoint(hass: HomeAssistant):
     await climate.async_turn_on()
     await climate.async_turn_off()
     await climate.async_set_temperature(**{ATTR_TEMPERATURE: 99})
-    assert sent_commands(coordinator, _body(ROTENSO_BASELINE)) == [
-        _rotenso_set(power=0x01),
-        _rotenso_set(power=0x01),
-        SET_RESTORE,
-        _rotenso_set(zone1=55),
+    assert sent_commands(coordinator, curve_off_body) == [
+        _rotenso_set(power=0x01, flags=0x00),
+        _rotenso_set(power=0x01, flags=0x00),
+        _rotenso_set(flags=0x00),
+        _rotenso_set(zone1=55, flags=0x00),
     ]
     with pytest.raises(HomeAssistantError):
         await climate.async_set_hvac_mode(HVACMode.AUTO)
     assert coordinator.async_execute_plan.await_count == 4
+
+
+async def test_climate_control_refuses_water_target_while_weather_curve_is_on(
+    hass: HomeAssistant,
+):
+    """Zone-1 climate keeps displaying target but refuses writes while curve is on (#555)."""
+    coordinator = _control_coordinator(hass)
+    coordinator.async_execute_plan = AsyncMock()  # type: ignore[method-assign]
+    climate = ILetComfortClimate(coordinator)
+
+    assert climate.target_temperature == 29.0
+    assert climate.supported_features & 0x01  # TARGET_TEMPERATURE kept for display
+    with pytest.raises(HomeAssistantError, match="weather curve is on"):
+        await climate.async_set_temperature(**{ATTR_TEMPERATURE: 28})
+    coordinator.async_execute_plan.assert_not_awaited()
+    coordinator.client.async_send_hex_command.assert_not_called()  # type: ignore[attr-defined]
+
+    # Power / mode controls still work while the curve is active.
+    await climate.async_set_hvac_mode(HVACMode.HEAT)
+    assert sent_commands(coordinator, _body(ROTENSO_BASELINE)) == [
+        _rotenso_set(power=0x01),
+    ]
+
+
+async def test_climate_stale_cache_curve_off_refused_after_fresh_read(
+    hass: HomeAssistant,
+):
+    """If the curve turned on on the unit since the last poll, fresh 0x01 blocks SET (#555)."""
+    # Zone 1: cached curve OFF, fresh 0x01 reply reports curve ON.
+    z1_coord = _control_coordinator(hass)
+    z1_coord.data = make_state(
+        decode_atw_status(_curve_off(_body(ROTENSO_BASELINE))),
+        z1_coord.data.sensors,
+        sn8=ATW_SN8,
+    )
+    send = z1_coord.client.async_send_hex_command  # type: ignore[attr-defined]
+    send.return_value = ROTENSO_BASELINE
+    with pytest.raises(HomeAssistantError, match="weather curve is on"):
+        await ILetComfortClimate(z1_coord).async_set_temperature(
+            **{ATTR_TEMPERATURE: 28}
+        )
+    assert send.call_count == 1  # fresh 0x01 read only; no SET
+    z1_coord.async_request_refresh.assert_not_awaited()  # type: ignore[attr-defined]
+
+    # Zone 2: cached curve OFF, fresh 0x01 reply reports curve ON.
+    z2_coord = _coordinator(hass, _curve_off(KAISAI_DUAL_ZONE, zone1=False, zone2=True))
+    z2_coord._c3_basic_control = True
+    z2_coord.async_request_refresh = AsyncMock()  # type: ignore[method-assign]
+    z2_coord._async_login = AsyncMock()  # type: ignore[method-assign]
+    z2_send = z2_coord.client.async_send_hex_command  # type: ignore[attr-defined]
+    z2_send.return_value = (
+        "aa,23,c3,00,00,00,00,00,00,03,"
+        + ",".join(f"{b:02x}" for b in KAISAI_DUAL_ZONE)
+        + ",00"
+    )
+    with pytest.raises(HomeAssistantError, match="weather curve is on"):
+        await ILetComfortC3Zone2Climate(z2_coord).async_set_temperature(
+            **{ATTR_TEMPERATURE: 27}
+        )
+    assert z2_send.call_count == 1  # fresh 0x01 read only; no SET
+    z2_coord.async_request_refresh.assert_not_awaited()  # type: ignore[attr-defined]
 
 
 async def test_climate_control_reports_cooling_with_cooling_limits(hass: HomeAssistant):
@@ -1128,47 +1278,39 @@ async def test_switches(hass: HomeAssistant):
     coordinator.async_execute_plan = AsyncMock()  # type: ignore[method-assign]
     fresh = {0x01: _body(ROTENSO_BASELINE), 0x05: ROTENSO_SILENCE_QUERY}
 
-    curve = ILetComfortC3CurveSwitch(coordinator)
+    curve = ILetComfortSwitch(coordinator, C3_CURVE_SWITCH_DESCRIPTION)
     assert curve.is_on is True
     await curve.async_turn_off()
     assert sent_commands(coordinator, fresh) == [SET_CURVE_OFF]
 
-    silent = ILetComfortC3FeatureSwitch(
-        coordinator,
-        FEATURE_SILENT,
-        "Silent Mode",
-        "mdi:volume-off",
-        lambda state: state.silent_enabled,
-    )
+    silent = ILetComfortSwitch(coordinator, C3_SILENT_SWITCH_DESCRIPTION)
     assert silent.unique_id == "APPL1_silent_mode"
     assert silent.is_on is False
     await silent.async_turn_on()
     assert sent_commands(coordinator, fresh)[-1] == SET_SILENT_ON
 
     # ECO switch reads live 0x07 status.atw.eco_mode even when 0x01 basic.eco_mode is False.
-    eco = ILetComfortC3FeatureSwitch(
-        coordinator,
-        FEATURE_ECO,
-        "ECO Mode",
-        "mdi:leaf",
-        lambda state: state.eco_enabled,
-    )
+    eco = ILetComfortSwitch(coordinator, C3_ECO_SWITCH_DESCRIPTION)
     assert eco.is_on is False
+    eco_status = dataclasses.replace(
+        coordinator.data.status,
+        dialect_status=dataclasses.replace(
+            atw_dialect_status(coordinator.data.status),
+            features=dataclasses.replace(
+                atw_features(coordinator.data.status), eco_mode=True
+            ),
+        ),
+    )
     coordinator.data = dataclasses.replace(
         coordinator.data,
-        status=dataclasses.replace(
-            coordinator.data.status,
-            dialect_status=dataclasses.replace(
-                atw_dialect_status(coordinator.data.status),
-                features=dataclasses.replace(
-                    atw_features(coordinator.data.status), eco_mode=True
-                ),
-            ),
+        status=eco_status,
+        dialect_view=get_adapter(ATW_SN8).project_state(
+            eco_status, coordinator.data.sensors
         ),
     )
     assert eco.is_on is True
 
-    fast_dhw = ILetComfortC3FastDhwSwitch(coordinator)
+    fast_dhw = ILetComfortSwitch(coordinator, C3_FAST_DHW_SWITCH_DESCRIPTION)
     assert fast_dhw.unique_id == "APPL1_fast_dhw"
     assert fast_dhw.is_on is False
     await fast_dhw.async_turn_on()
@@ -1182,7 +1324,7 @@ async def test_switches(hass: HomeAssistant):
 async def test_mute_select_routes_to_c3_feature_when_opt_in(hass: HomeAssistant):
     coordinator = _control_coordinator(hass)
     coordinator.async_execute_plan = AsyncMock()  # type: ignore[method-assign]
-    select = ILetComfortMuteSelect(coordinator)
+    select = ILetComfortSelect(coordinator, MUTE_SELECT_DESCRIPTION)
 
     await select.async_select_option("Level 1")
     await select.async_select_option("Level 2")
@@ -1203,11 +1345,11 @@ async def test_mute_select_routes_to_c3_feature_when_opt_in(hass: HomeAssistant)
     # Without opt-in, legacy set_device refuses ATW without sending any command.
     read_only = _control_coordinator(hass, enabled=False)
     client = ILetComfortClient()
-    client.send_hex_command = MagicMock()  # type: ignore[method-assign]
+    client.async_send_hex_command = AsyncMock()  # type: ignore[method-assign]
     read_only.client = client
     with pytest.raises(HomeAssistantError, match="171H120F"):
-        await ILetComfortMuteSelect(read_only).async_select_option("Level 1")
-    client.send_hex_command.assert_not_called()
+        await ILetComfortSelect(read_only, MUTE_SELECT_DESCRIPTION).async_select_option("Level 1")
+    client.async_send_hex_command.assert_not_called()
 
 
 async def test_c3_switches_added_only_with_opt_in(hass: HomeAssistant):
@@ -1354,9 +1496,11 @@ def test_decode_and_write_kaisai_dual_zone():
     assert off_cool[11] & 0x02 == 0
     assert off_cool[12] == C3_MODE_COOL
 
-    # Out-of-range Zone-2 target is rejected.
+    # Out-of-range Zone-2 target is rejected (with Zone-2 curve off).
+    z2_curve_off = decode_c3_basic(_curve_off(KAISAI_DUAL_ZONE, zone1=False, zone2=True))
+    assert z2_curve_off is not None
     with pytest.raises(ValueError, match="Zone-2 target"):
-        apply_basic_changes(basic, zone2_water_target=60)
+        apply_basic_changes(z2_curve_off, zone2_water_target=60)
 
     # Zone-2 without water-temp flag refuses zone2_water_target.
     no_z2_water = bytearray(KAISAI_DUAL_ZONE)
@@ -1408,23 +1552,34 @@ async def test_zone2_climate_read_only_and_opt_in_control(hass: HomeAssistant):
     with pytest.raises(HomeAssistantError, match="disabled by default"):
         await zone2_ro.async_set_hvac_mode(HVACMode.OFF)
 
-    # Opt-in enabled: routes Heat/Off and water setpoint to async_set_c3_basic.
+    # Opt-in enabled with Zone-2 curve ON: keeps displaying target, refuses
+    # water setpoint writes without sending any command, still allows power (#555).
     ctrl = _coordinator(hass, KAISAI_DUAL_ZONE)
     ctrl._c3_basic_control = True
     ctrl.async_execute_plan = AsyncMock()  # type: ignore[method-assign]
     zone2 = ILetComfortC3Zone2Climate(ctrl)
-    assert zone2.supported_features != 0
+    assert zone2.supported_features & 0x01  # TARGET_TEMPERATURE kept for display
+    with pytest.raises(HomeAssistantError, match="weather curve is on"):
+        await zone2.async_set_temperature(**{ATTR_TEMPERATURE: 27})
+    ctrl.async_execute_plan.assert_not_awaited()
     await zone2.async_turn_off()
     await zone2.async_turn_on()
-    await zone2.async_set_temperature(**{ATTR_TEMPERATURE: 99})
     assert sent_commands(ctrl, KAISAI_DUAL_ZONE) == [
         _kaisai_set(power=0x05),
         _kaisai_set(power=0x07),
-        _kaisai_set(zone2=55),
+    ]
+
+    # With Zone-2 curve OFF: routes water setpoint to async_set_c3_basic.
+    z2_curve_off = _curve_off(KAISAI_DUAL_ZONE, zone1=False, zone2=True)
+    ctrl.data = make_state(decode_atw_status(z2_curve_off), ctrl.data.sensors, sn8=ATW_SN8)
+    ctrl.async_execute_plan.reset_mock()
+    await zone2.async_set_temperature(**{ATTR_TEMPERATURE: 99})
+    assert sent_commands(ctrl, z2_curve_off) == [
+        _kaisai_set(zone2=55, flags=0x01),
     ]
     with pytest.raises(HomeAssistantError):
         await zone2.async_set_hvac_mode(HVACMode.COOL)
-    assert ctrl.async_execute_plan.await_count == 3
+    assert ctrl.async_execute_plan.await_count == 1
 
     # Cool mode reports COOL with Zone-2 cooling limits.
     ctrl.data = make_state(decode_atw_status(_cooling(KAISAI_DUAL_ZONE)), ctrl.data.sensors, sn8=ATW_SN8)
@@ -1457,7 +1612,7 @@ async def test_zone2_curve_switch_added_for_dual_zone_opt_in(hass: HomeAssistant
         "APPL1_zone1_curve",
         "APPL1_zone2_curve",
     ]
-    z2_curve = next(e for e in added if isinstance(e, ILetComfortC3Zone2CurveSwitch))
+    z2_curve = next(e for e in added if e.unique_id == "APPL1_zone2_curve")
     assert z2_curve.available is True
     assert z2_curve.is_on is True
     await z2_curve.async_turn_off()

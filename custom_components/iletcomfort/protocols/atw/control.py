@@ -4,21 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...api import ITSStatus
-from ...c3_basic import (
-    BODY_BASIC,
-    BODY_ECO,
-    BODY_SILENCE,
-    C3_MODE_COOL,
-    C3_MODE_HEAT,
-    C3BasicStatus,
-    apply_basic_changes,
-    build_basic_set,
-    build_feature_set,
-    decode_c3_basic,
-)
-from ...c3_frame import build_c3_query
-from ...cloud import ApiError
 from ...commands import (
     HeatPumpCommand,
     SetBoostCommand,
@@ -35,7 +20,9 @@ from ...commands import (
     SetZoneRunModeCommand,
     SetZoneTargetCommand,
 )
-from ..kjrh120l import zone1_run_mode_setpoint
+from ...dollin_protocol import ApiError
+from ..codecs import build_c3_query
+from ..its import ITSStatus
 from ..standard import default_climate_temp_bounds
 from ..views import (
     ATW_CONTROL_DISABLED,
@@ -57,6 +44,20 @@ from ..write import (
     WriteContext,
     WritePlan,
     WriteRefused,
+)
+from .c3_basic import (
+    ATW_ZONE1_CURVE_TARGET_REFUSED,
+    ATW_ZONE2_CURVE_TARGET_REFUSED,
+    BODY_BASIC,
+    BODY_ECO,
+    BODY_SILENCE,
+    C3_MODE_COOL,
+    C3_MODE_HEAT,
+    C3BasicStatus,
+    apply_basic_changes,
+    build_basic_set,
+    build_feature_set,
+    decode_c3_basic,
 )
 from .decode import atw_c3_basic
 
@@ -168,6 +169,11 @@ def atw_climate_view(status: ITSStatus | None, ctx: ViewContext) -> ClimateView:
         max_temp=high,
         supports_target_temperature=True,
         supports_turn_on_off=True,
+        temperature_refusal=(
+            ATW_ZONE1_CURVE_TARGET_REFUSED
+            if basic.zone1_water_temp and basic.zone1_curve
+            else None
+        ),
     )
 
 
@@ -207,6 +213,11 @@ def atw_zone2_climate_view(status: ITSStatus | None, ctx: ViewContext) -> Climat
         supports_turn_on_off=writable,
         available=basic.double_zone,
         read_only_reason=None if control else ATW_CONTROL_DISABLED,
+        temperature_refusal=(
+            ATW_ZONE2_CURVE_TARGET_REFUSED
+            if writable and basic.zone2_water_temp and basic.zone2_curve
+            else None
+        ),
         settable_hvac_modes=HEAT_OFF_MODES,
     )
 
@@ -310,7 +321,6 @@ def plan_atw_write(command: HeatPumpCommand, ctx: WriteContext) -> WritePlan:
         _require_control()
         return _c3_feature_plan(BODY_ECO, command.enabled)
     if isinstance(command, SetZoneRunModeCommand):
-        zone1_run_mode_setpoint(ctx, command.mode)
         raise ApiError(KJRH120L_ONLY_ZONE1)
 
     _require_control()

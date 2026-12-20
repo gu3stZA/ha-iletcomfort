@@ -37,13 +37,17 @@ from custom_components.iletcomfort.const import (
     REGION_US,
 )
 from custom_components.iletcomfort.number import ILetComfortKjrh120lZone1Setpoint
-from custom_components.iletcomfort.protocols import WriteContext, get_adapter, run_write_plan
+from custom_components.iletcomfort.protocols import WriteContext, async_run_write_plan, get_adapter
 from custom_components.iletcomfort.protocols.kjrh120l import decode_kjrh120l_status
 from custom_components.iletcomfort.protocols.profile import KJRH120L_SN8
-from custom_components.iletcomfort.select import ILetComfortKjrh120lModeSelect
+from custom_components.iletcomfort.select import (
+    KJRH120L_MODE_SELECT_DESCRIPTION,
+    ILetComfortSelect,
+)
 from custom_components.iletcomfort.switch import (
-    ILetComfortKjrh120lDhwPowerSwitch,
-    ILetComfortKjrh120lZone1PowerSwitch,
+    KJRH120L_DHW_POWER_SWITCH_DESCRIPTION,
+    KJRH120L_ZONE1_POWER_SWITCH_DESCRIPTION,
+    ILetComfortSwitch,
 )
 from tests.kjrh120l_snapshots import KJRH120L_SNAPSHOT_A, KJRH120L_SNAPSHOT_B
 from tests.snapshot_helpers import make_state
@@ -164,8 +168,9 @@ def test_zone1_number_keeps_previous_unique_id_and_name():
     [(3, "heat"), (2, "cool"), (5, "auto"), (1, None), (0, None), (4, None)],
 )
 def test_mode_select_reports_heat_cool_and_auto_only(run_mode, expected):
-    entity = ILetComfortKjrh120lModeSelect(
-        _coordinator(_with(KJRH120L_SNAPSHOT_A, b11=run_mode))
+    entity = ILetComfortSelect(
+        _coordinator(_with(KJRH120L_SNAPSHOT_A, b11=run_mode)),
+        KJRH120L_MODE_SELECT_DESCRIPTION,
     )
 
     assert entity.options == ["heat", "cool", "auto"]
@@ -174,7 +179,9 @@ def test_mode_select_reports_heat_cool_and_auto_only(run_mode, expected):
 
 async def test_mode_select_heat_to_cool_sends_cool_range_target_not_heat_target():
     """Reviewer P1: Heat 50 -> Cool with range 5-25 sends 25."""
-    entity = ILetComfortKjrh120lModeSelect(_coordinator(KJRH120L_SNAPSHOT_A))
+    entity = ILetComfortSelect(
+        _coordinator(KJRH120L_SNAPSHOT_A), KJRH120L_MODE_SELECT_DESCRIPTION
+    )
 
     await entity.async_select_option("cool")
 
@@ -182,8 +189,9 @@ async def test_mode_select_heat_to_cool_sends_cool_range_target_not_heat_target(
 
 
 async def test_mode_select_cool_to_heat_clamps_up_to_heat_minimum():
-    entity = ILetComfortKjrh120lModeSelect(
-        _coordinator(_with(KJRH120L_SNAPSHOT_A, b11=2, b12=20))
+    entity = ILetComfortSelect(
+        _coordinator(_with(KJRH120L_SNAPSHOT_A, b11=2, b12=20)),
+        KJRH120L_MODE_SELECT_DESCRIPTION,
     )
 
     await entity.async_select_option("heat")
@@ -192,7 +200,9 @@ async def test_mode_select_cool_to_heat_clamps_up_to_heat_minimum():
 
 
 async def test_mode_select_heat_keeps_setpoint_inside_heat_range():
-    entity = ILetComfortKjrh120lModeSelect(_coordinator(KJRH120L_SNAPSHOT_A))
+    entity = ILetComfortSelect(
+        _coordinator(KJRH120L_SNAPSHOT_A), KJRH120L_MODE_SELECT_DESCRIPTION
+    )
 
     await entity.async_select_option("heat")
 
@@ -208,7 +218,7 @@ async def test_mode_select_heat_keeps_setpoint_inside_heat_range():
     ],
 )
 async def test_mode_select_refuses_without_setpoint_or_destination_range(body):
-    entity = ILetComfortKjrh120lModeSelect(_coordinator(body))
+    entity = ILetComfortSelect(_coordinator(body), KJRH120L_MODE_SELECT_DESCRIPTION)
 
     with pytest.raises(HomeAssistantError):
         await entity.async_select_option("cool")
@@ -217,7 +227,9 @@ async def test_mode_select_refuses_without_setpoint_or_destination_range(body):
 
 
 async def test_mode_select_refuses_unknown_option():
-    entity = ILetComfortKjrh120lModeSelect(_coordinator(KJRH120L_SNAPSHOT_A))
+    entity = ILetComfortSelect(
+        _coordinator(KJRH120L_SNAPSHOT_A), KJRH120L_MODE_SELECT_DESCRIPTION
+    )
 
     with pytest.raises(HomeAssistantError):
         await entity.async_select_option("dry")
@@ -226,7 +238,9 @@ async def test_mode_select_refuses_unknown_option():
 
 
 def test_mode_select_keeps_previous_unique_id_and_name():
-    entity = ILetComfortKjrh120lModeSelect(_coordinator(KJRH120L_SNAPSHOT_A))
+    entity = ILetComfortSelect(
+        _coordinator(KJRH120L_SNAPSHOT_A), KJRH120L_MODE_SELECT_DESCRIPTION
+    )
 
     assert entity.unique_id == "APPL1_kjrh120l_mode"
     assert entity.translation_key == "kjrh120l_mode"
@@ -236,8 +250,12 @@ def test_mode_select_keeps_previous_unique_id_and_name():
 
 
 def test_zone1_power_switch_reads_body8():
-    on = ILetComfortKjrh120lZone1PowerSwitch(_coordinator(KJRH120L_SNAPSHOT_A))
-    off = ILetComfortKjrh120lZone1PowerSwitch(_coordinator(KJRH120L_SNAPSHOT_B))
+    on = ILetComfortSwitch(
+        _coordinator(KJRH120L_SNAPSHOT_A), KJRH120L_ZONE1_POWER_SWITCH_DESCRIPTION
+    )
+    off = ILetComfortSwitch(
+        _coordinator(KJRH120L_SNAPSHOT_B), KJRH120L_ZONE1_POWER_SWITCH_DESCRIPTION
+    )
 
     assert on.is_on is True
     assert off.is_on is False
@@ -245,7 +263,9 @@ def test_zone1_power_switch_reads_body8():
 
 
 async def test_zone1_power_switch_writes_field_00():
-    entity = ILetComfortKjrh120lZone1PowerSwitch(_coordinator(KJRH120L_SNAPSHOT_B))
+    entity = ILetComfortSwitch(
+        _coordinator(KJRH120L_SNAPSHOT_B), KJRH120L_ZONE1_POWER_SWITCH_DESCRIPTION
+    )
 
     await entity.async_turn_on()
     await entity.async_turn_off()
@@ -254,7 +274,9 @@ async def test_zone1_power_switch_writes_field_00():
 
 
 def test_zone1_power_switch_keeps_previous_unique_id_and_name():
-    entity = ILetComfortKjrh120lZone1PowerSwitch(_coordinator(KJRH120L_SNAPSHOT_A))
+    entity = ILetComfortSwitch(
+        _coordinator(KJRH120L_SNAPSHOT_A), KJRH120L_ZONE1_POWER_SWITCH_DESCRIPTION
+    )
 
     assert entity.unique_id == "APPL1_kjrh120l_zone1_power"
     assert entity.translation_key == "kjrh120l_zone1_power"
@@ -264,14 +286,19 @@ def test_zone1_power_switch_keeps_previous_unique_id_and_name():
 
 
 def test_dhw_power_switch_reads_body10_and_handles_truncated_or_none():
-    on = ILetComfortKjrh120lDhwPowerSwitch(_coordinator(KJRH120L_SNAPSHOT_A))
-    off = ILetComfortKjrh120lDhwPowerSwitch(
-        _coordinator(_with(KJRH120L_SNAPSHOT_A, b10=0))
+    on = ILetComfortSwitch(
+        _coordinator(KJRH120L_SNAPSHOT_A), KJRH120L_DHW_POWER_SWITCH_DESCRIPTION
     )
-    short = ILetComfortKjrh120lDhwPowerSwitch(_coordinator(KJRH120L_SNAPSHOT_A[:10]))
+    off = ILetComfortSwitch(
+        _coordinator(_with(KJRH120L_SNAPSHOT_A, b10=0)),
+        KJRH120L_DHW_POWER_SWITCH_DESCRIPTION,
+    )
+    short = ILetComfortSwitch(
+        _coordinator(KJRH120L_SNAPSHOT_A[:10]), KJRH120L_DHW_POWER_SWITCH_DESCRIPTION
+    )
     no_data_coord = _coordinator(KJRH120L_SNAPSHOT_A)
     no_data_coord.data = None
-    no_data = ILetComfortKjrh120lDhwPowerSwitch(no_data_coord)
+    no_data = ILetComfortSwitch(no_data_coord, KJRH120L_DHW_POWER_SWITCH_DESCRIPTION)
 
     assert on.is_on is True
     assert off.is_on is False
@@ -280,7 +307,9 @@ def test_dhw_power_switch_reads_body10_and_handles_truncated_or_none():
 
 
 async def test_dhw_power_switch_writes_mode_on_off():
-    entity = ILetComfortKjrh120lDhwPowerSwitch(_coordinator(KJRH120L_SNAPSHOT_A))
+    entity = ILetComfortSwitch(
+        _coordinator(KJRH120L_SNAPSHOT_A), KJRH120L_DHW_POWER_SWITCH_DESCRIPTION
+    )
 
     await entity.async_turn_on()
     await entity.async_turn_off()
@@ -289,19 +318,21 @@ async def test_dhw_power_switch_writes_mode_on_off():
 
 
 def test_dhw_power_switch_unique_id_and_name():
-    entity = ILetComfortKjrh120lDhwPowerSwitch(_coordinator(KJRH120L_SNAPSHOT_A))
+    entity = ILetComfortSwitch(
+        _coordinator(KJRH120L_SNAPSHOT_A), KJRH120L_DHW_POWER_SWITCH_DESCRIPTION
+    )
 
     assert entity.unique_id == "APPL1_kjrh120l_dhw_power"
     assert entity.translation_key == "kjrh120l_dhw_power"
 
 
-def test_client_kjrh120l_dhw_power_commands():
+async def test_client_kjrh120l_dhw_power_commands():
     client = ILetComfortClient(api_base="https://us.dollin.net")
     adapter = get_adapter(KJRH120L_SN8)
-    with patch.object(client, "send_hex_command", return_value="") as mock_send:
+    with patch.object(client, "async_send_hex_command", new_callable=AsyncMock, return_value="") as mock_send:
         for on in (True, False):
             plan = adapter.plan_write(SetDhwPowerCommand(on=on), WriteContext())
-            run_write_plan(plan, lambda hex_: client.send_hex_command("APPL1", hex_))
+            await async_run_write_plan(plan, lambda hex_: client.async_send_hex_command("APPL1", hex_))
 
     assert mock_send.call_args_list[0].args == ("APPL1", "00020101ff")
     assert mock_send.call_args_list[1].args == ("APPL1", "00020100ff")
@@ -332,7 +363,8 @@ def mock_client():
         ),
     ):
         client = cls.return_value
-        client.load_token.return_value = True
+        client.access_token = "tok"
+        client.async_login = AsyncMock(return_value={"accessToken": "tok"})
         client.async_query_sensors = AsyncMock(return_value=ITSSensors())
         yield client
 
@@ -357,7 +389,9 @@ async def _setup(
         domain=DOMAIN, unique_id="user@example.com:APPL1", data=data, version=2
     )
     entry.add_to_hass(hass)
-    client.list_appliances.return_value = [{"applianceCode": "APPL1", "sn8": sn8}]
+    client.async_list_appliances = AsyncMock(
+        return_value=[{"applianceCode": "APPL1", "sn8": sn8}]
+    )
     client.async_query_status = AsyncMock(return_value=_status_for(sn8, body))
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()

@@ -6,20 +6,6 @@ import dataclasses
 from collections.abc import Callable
 from typing import Any
 
-from ..api import (
-    MODE_COOL,
-    MODE_HEAT,
-    MODE_MAP,
-    MODE_OFF,
-    MODE_WATERPUMP,
-    QUERY_TO_SET_MODE,
-    TEMP_RANGES,
-    ITSSensors,
-    ITSStatus,
-    decode_its_status,
-)
-from ..c3_frame import build_c3_query, build_c3_set
-from ..cloud import ApiError
 from ..commands import (
     HeatPumpCommand,
     SetBoostCommand,
@@ -36,8 +22,21 @@ from ..commands import (
     SetZoneRunModeCommand,
     SetZoneTargetCommand,
 )
-from .adapter import BaseProtocolAdapter
-from .kjrh120l import zone1_run_mode_setpoint
+from ..dollin_protocol import ApiError
+from .base import BaseProtocolAdapter
+from .codecs import build_c3_query, build_c3_set
+from .its import (
+    MODE_COOL,
+    MODE_HEAT,
+    MODE_MAP,
+    MODE_OFF,
+    MODE_WATERPUMP,
+    QUERY_TO_SET_MODE,
+    TEMP_RANGES,
+    ITSSensors,
+    ITSStatus,
+    decode_its_status,
+)
 from .profile import ModelProfile
 from .views import (
     LEGACY_BOOST_MUTE,
@@ -204,7 +203,6 @@ def plan_legacy_its_write(
             raise ApiError(KJRH120L_ONLY_ZONE1)
         raise WriteRefused(C3_CONTROL_DISABLED)
     if isinstance(command, SetZoneRunModeCommand):
-        zone1_run_mode_setpoint(ctx, command.mode)
         raise ApiError(KJRH120L_ONLY_ZONE1)
     if isinstance(
         command,

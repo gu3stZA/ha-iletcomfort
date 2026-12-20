@@ -444,21 +444,6 @@ def test_atw_template_sensor_variants_are_unavailable(name):
 @pytest.mark.parametrize(
     "body",
     [
-        # More than two distinct idle headers with all slots idle.
-        _bytes(
-            "02,00,03,18,00,00,00,00,03,28,00,00,00,00,03,1e,00,00,00,00,"
-            "03,1e,00,00,00,00,03,1e,00,00,00,00,03,1e,00,00,00,00"
-        ),
-        # Idle slot tag (0x05) is not an allowed idle mode tag (0x02/0x03).
-        _bytes(
-            "02,00,03,1e,00,00,00,00,05,1e,00,00,00,00,03,1e,00,00,00,00,"
-            "03,1e,00,00,00,00,03,1e,00,00,00,00,03,1e,00,00,00,00"
-        ),
-        # More than two distinct idle headers even with an active slot.
-        _bytes(
-            "02,00,03,19,00,00,00,00,03,28,07,1e,00,00,02,0c,00,00,00,00,"
-            "03,20,00,00,00,00,02,0c,00,00,00,00,02,0c,00,00,00,00"
-        ),
         # Disallowed tag byte (0x04) in a schedule slot.
         _bytes(
             "02,00,04,19,00,00,00,00,03,28,07,1e,00,00,02,0c,00,00,00,00,"
@@ -709,9 +694,12 @@ def test_aquapura_51byte_write_preserves_dhw_mode_bounds_and_echo_bytes():
     body[24] = 0x90  # sterilizeEn (0x80) | openPTC (0x10)
     body[26:31] = bytes([0x34, 0x25, 0x34, 0x2a, 0x01])  # vacation start/end/mode
 
+    from custom_components.iletcomfort.protocols import ViewContext
+
     adapter = get_adapter(ModelProfile.AQUAPURA)
     status = adapter.decode_status(decode_its_status(bytes(body)))
-    assert adapter.climate_temp_bounds(status, None) == (20.0, 75.0)
+    view = adapter.climate_view(status, ViewContext())
+    assert (view.min_temp, view.max_temp) == (20.0, 75.0)
 
     plan = adapter.plan_write(
         SetTargetTemperatureCommand(50),
@@ -970,23 +958,41 @@ def test_standard_profile_sensors_apply_51byte_lua_layout_for_unknown_sn8(sn8):
     assert out.suction_temp == 18.0
 
 
-def test_query_status_standard_path_unchanged_with_unknown_sn8():
-    """query_status with an unknown sn8 returns the identical legacy decode."""
+async def test_query_status_standard_path_unchanged_with_unknown_sn8():
+    """async_query_status with an unknown sn8 returns the identical legacy decode."""
+    from unittest.mock import AsyncMock, patch
+
     client = _make_client()
-    with patch_send(client, _c3_frame(ISSUE_11_STATUS_BODY)):
-        std = client.query_status("APPL1", get_adapter(None).plan_status_read())
-        with_sn8 = client.query_status("APPL1", get_adapter("UNKNOWN8").plan_status_read())
+    with patch.object(
+        client,
+        "async_send_hex_command",
+        new_callable=AsyncMock,
+        return_value=_c3_frame(ISSUE_11_STATUS_BODY),
+    ):
+        std = await client.async_query_status("APPL1", get_adapter(None).plan_status_read())
+        with_sn8 = await client.async_query_status(
+            "APPL1", get_adapter("UNKNOWN8").plan_status_read()
+        )
 
     assert with_sn8.set_temperature == std.set_temperature
     assert with_sn8.error_code == std.error_code
     assert with_sn8.comp_running == std.comp_running
 
 
-def test_query_status_atw_routes_through_atw_layout():
-    """query_status with the ATW sn8 applies the ATW status layout."""
+async def test_query_status_atw_routes_through_atw_layout():
+    """async_query_status with the ATW sn8 applies the ATW status layout."""
+    from unittest.mock import AsyncMock, patch
+
     client = _make_client()
-    with patch_send(client, _c3_frame(ATW_FRAMES["state1"])):
-        status = client.query_status("APPL1", get_adapter(ATW_SN8).plan_status_read())
+    with patch.object(
+        client,
+        "async_send_hex_command",
+        new_callable=AsyncMock,
+        return_value=_c3_frame(ATW_FRAMES["state1"]),
+    ):
+        status = await client.async_query_status(
+            "APPL1", get_adapter(ATW_SN8).plan_status_read()
+        )
 
     assert status.set_temperature == 50
     assert status.t5s_def == 21.0
@@ -1258,8 +1264,8 @@ def test_aquapura_off_bounds_not_limited_to_last_cool_range():
     view = adapter.climate_view(status, ViewContext())
     assert view.hvac_mode == "off"
     assert (view.min_temp, view.max_temp) == (10.0, 40.0)
-    assert adapter.climate_temp_bounds(status, MODE_HEAT) == (10.0, 40.0)
-    assert adapter.climate_temp_bounds(status, MODE_COOL) == (12.0, 40.0)
+    assert adapter._climate_temp_bounds(status, MODE_HEAT) == (10.0, 40.0)
+    assert adapter._climate_temp_bounds(status, MODE_COOL) == (12.0, 40.0)
 
     plan = adapter.plan_write(SetTargetTemperatureCommand(32), WriteContext(status=status))
     frame = bytes.fromhex(plan.resolve(body))
@@ -1301,4 +1307,4 @@ def test_aquapura_switching_mode_uses_the_new_modes_range():
 
     # Heat -> Heat keeps the live limits (DHW counts as Heat).
     _adapter, status, body = _pool_status(2)
-    assert _adapter.climate_temp_bounds(status, MODE_HEAT) == (12.0, 30.0)
+    assert _adapter._climate_temp_bounds(status, MODE_HEAT) == (12.0, 30.0)

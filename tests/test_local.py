@@ -22,7 +22,6 @@ from custom_components.iletcomfort.api import (
     extract_c3_body,
     parse_hex_response,
 )
-from custom_components.iletcomfort.c3_frame import build_c3_frame
 from custom_components.iletcomfort.commands import SetHvacModeCommand
 from custom_components.iletcomfort.const import (
     CONF_APPLIANCE_CODE,
@@ -43,6 +42,7 @@ from custom_components.iletcomfort.const import (
 from custom_components.iletcomfort.coordinator import ILetComfortCoordinator
 from custom_components.iletcomfort.local import LocalTransport, select_response
 from custom_components.iletcomfort.protocols import get_adapter
+from custom_components.iletcomfort.protocols.codecs import build_c3_frame
 
 # Real frames captured over the LAN from a 14.5 kW ITS pool heat pump
 # (sn8 171000AU) while heating: mode Heat, setpoint 40 C, compressor 83 Hz,
@@ -249,17 +249,19 @@ async def test_auth_failure_keeps_cause(hass: HomeAssistant, fake_lan):
     assert isinstance(info.value.__cause__, AuthenticationError)
 
 
-def test_client_routes_hex_commands_to_local_transport():
+async def test_client_routes_hex_commands_to_local_transport():
     client = ILetComfortClient()
-    client._v2_request = MagicMock(side_effect=AssertionError("cloud used"))
+    client._post_async = AsyncMock(side_effect=AssertionError("cloud used"))
     client.local_transport = MagicMock()
-    client.local_transport.send_hex_command.return_value = LAN_STATUS.hex()
+    client.local_transport.async_send_hex_command = AsyncMock(
+        return_value=LAN_STATUS.hex()
+    )
 
-    status = client.query_status(
+    status = await client.async_query_status(
         str(DEVICE_ID), get_adapter("171000AU").plan_status_read()
     )
 
-    client.local_transport.send_hex_command.assert_called_once_with(
+    client.local_transport.async_send_hex_command.assert_awaited_once_with(
         STATUS_QUERY.hex()
     )
     assert status.comp_frq == 83
@@ -318,9 +320,8 @@ async def test_local_mode_overrides_phone_app_restrictions(hass: HomeAssistant):
     assert coord._push_requested is False
 
     coord.async_request_refresh = AsyncMock()
-    # HA injects its aiohttp session, so reads and writes take the async path;
-    # it must still go over the LAN, never the cloud.
-    assert coord.client.uses_async_transport is True
+    # Reads and writes use the async path; it must go over the LAN, never
+    # the cloud.
     with (
         patch.object(
             coord.local_transport,
@@ -356,7 +357,7 @@ async def test_sn8_falls_back_to_persisted_value(hass: HomeAssistant):
     # Local mode with a known sn8 must not query the cloud each poll.
     coord.client = MagicMock()
     await coord._ensure_appliance_meta()
-    coord.client.list_appliances.assert_not_called()
+    coord.client.async_list_appliances.assert_not_called()
 
 
 async def test_discovered_sn8_is_persisted(hass: HomeAssistant):
@@ -364,9 +365,9 @@ async def test_discovered_sn8_is_persisted(hass: HomeAssistant):
     entry.add_to_hass(hass)
     with patch("custom_components.iletcomfort.coordinator.ILetComfortClient"):
         coord = ILetComfortCoordinator(hass, entry)
-    coord.client.list_appliances.return_value = [
-        {"applianceCode": str(DEVICE_ID), "sn8": "171000AU"},
-    ]
+    coord.client.async_list_appliances = AsyncMock(
+        return_value=[{"applianceCode": str(DEVICE_ID), "sn8": "171000AU"}]
+    )
     await coord._ensure_appliance_meta()
     assert entry.data[CONF_SN8] == "171000AU"
 
@@ -376,8 +377,7 @@ async def test_local_mode_survives_cloud_login_failure(hass: HomeAssistant):
     entry.add_to_hass(hass)
     coord = ILetComfortCoordinator(hass, entry)
     coord.client = MagicMock()
-    coord.client.load_token.return_value = False
-    coord.client.login.side_effect = ApiError("cloud down")
+    coord.client.async_login = AsyncMock(side_effect=ApiError("cloud down"))
     coord.async_config_entry_first_refresh = MagicMock(return_value=_done())
     coord.async_start_push = MagicMock(return_value=_done())
 
@@ -390,8 +390,7 @@ async def test_cloud_mode_still_fails_on_login_failure(hass: HomeAssistant):
     entry.add_to_hass(hass)
     with patch("custom_components.iletcomfort.coordinator.ILetComfortClient"):
         coord = ILetComfortCoordinator(hass, entry)
-    coord.client.load_token.return_value = False
-    coord.client.login.side_effect = ApiError("cloud down")
+    coord.client.async_login = AsyncMock(side_effect=ApiError("cloud down"))
     with pytest.raises(ConfigEntryNotReady):
         await coord.async_first_refresh_with_login()
 

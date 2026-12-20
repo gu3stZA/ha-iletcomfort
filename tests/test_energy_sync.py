@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
-from datetime import date, datetime, timedelta
+from collections.abc import Iterable
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -19,7 +19,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.iletcomfort import energy_sync
+from custom_components.iletcomfort import energy_store, energy_sync
 from custom_components.iletcomfort.const import (
     CONF_ENERGY_BACKFILL_DAY,
     CONF_ENERGY_BACKFILL_FAILURES,
@@ -295,7 +295,7 @@ async def test_progress_is_not_saved_when_the_rows_are_not_stored(hass: HomeAssi
         nonlocal failed
         if not failed:
             failed = True
-            raise energy_sync.StatisticsNotStoredError("rows not found after the commit")
+            raise energy_store.StatisticsNotStoredError("rows not found after the commit")
         await original(metadata, rows, adjust_from, delta)
 
     h.store.async_write = lossy_write  # type: ignore[method-assign]
@@ -505,35 +505,43 @@ async def test_poll_and_sync_share_the_single_flight_re_auth(hass: HomeAssistant
     the old token before any re-auth starts.
     """
     h = _harness(hass, start_date="2026-06-19")
-    barrier = threading.Barrier(2, timeout=5)
+    both_started = asyncio.Event()
+    arrived = 0
     poll_calls = 0
-    original_start = h.client.get_start_date
+    original_start = h.client.async_get_start_date
     first_start = True
 
-    def start_date(sn: str) -> Any:
+    async def _wait_both() -> None:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            both_started.set()
+        await both_started.wait()
+
+    async def start_date(sn: str) -> Any:
         nonlocal first_start
         if first_start:
             first_start = False
             token = h.host.client.access_token
-            barrier.wait()
+            await _wait_both()
             if token == "token-1":
                 h.client.calls.append(("start", None, token))
                 raise EnergyAuthError("Energy service rejected the access token (code=14005)", code=14005)
-        return original_start(sn)
+        return await original_start(sn)
 
-    def poll() -> str:
+    async def poll() -> str:
         nonlocal poll_calls
         poll_calls += 1
         token = h.host.client.access_token
         if poll_calls == 1:
-            barrier.wait()
+            await _wait_both()
         if token == "token-1":
             raise AuthError("14005")
         return "ok"
 
-    h.client.get_start_date = start_date  # type: ignore[method-assign]
+    h.client.async_get_start_date = start_date  # type: ignore[method-assign]
     await asyncio.gather(
-        h.host.session.async_run_authenticated(poll, reason="poll"),
+        h.host.session.async_run_authenticated_coro(poll, reason="poll"),
         h.sync.async_run(initial=True),
     )
 
@@ -588,7 +596,7 @@ async def test_ha_primary_schedules_the_hourly_sync(
 
     assert h.client.hour_days == [date(2026, 6, 18), date(2026, 6, 19), date(2026, 6, 20)]
     await h.sync.async_stop()
-    assert h.client.closed
+    assert h.sync._stopping
 
 
 async def test_a_tick_during_a_run_is_skipped(hass: HomeAssistant) -> None:
@@ -789,7 +797,7 @@ async def test_stop_cancels_a_running_backfill_before_it_closes_the_client(
     await h.sync.async_stop()
     await hass.async_block_till_done(wait_background_tasks=True)
 
-    assert h.client.closed
+    assert h.sync._stopping
     assert h.host.entry.data.get(CONF_ENERGY_BACKFILL_DAY) == progress
     calls = len(h.client.calls)
     await h.sync.async_run()  # a stopped sync never runs again
@@ -844,8 +852,8 @@ async def test_a_login_that_times_out_is_tried_one_time_only(hass: HomeAssistant
 @pytest.mark.parametrize(
     "error",
     [
-        energy_sync.RecorderTimeoutError("the recorder did not commit in time"),
-        energy_sync.StatisticsNotStoredError("rows not found after the commit"),
+        energy_store.RecorderTimeoutError("the recorder did not commit in time"),
+        energy_store.StatisticsNotStoredError("rows not found after the commit"),
         ValueError("a stored statistics row has no state or sum"),
     ],
 )
@@ -870,3 +878,531 @@ async def test_recorder_errors_never_skip_a_backfill_day(hass: HomeAssistant, er
     assert CONF_ENERGY_BACKFILL_FAILURES not in h.host.entry.data
     assert CONF_ENERGY_BACKFILL_SKIPPED not in h.host.entry.data
     assert h.sync.status.skipped_days == 0
+
+
+# --- daily fallback (#529) -------------------------------------------------------
+
+
+async def test_daily_fallback_imports_past_days_when_hourly_returns_null(
+    hass: HomeAssistant,
+) -> None:
+    """When getHourInfoList returns data: null for past days, fall back to getAllInfoList (DAY)."""
+    # Backfill 17 June, lookback 18..20 June (TODAY = 20 June).
+    # 17, 18, 19 have hourly=None; 20 (today) has normal hourly data.
+    h = _harness(
+        hass,
+        start_date="2026-06-17",
+        days={
+            date(2026, 6, 17): None,
+            date(2026, 6, 18): None,
+            date(2026, 6, 19): None,
+        },
+        daily={
+            date(2026, 6, 17): "12.50",
+            date(2026, 6, 18): "14.00",
+            date(2026, 6, 19): "9.25",
+            date(2026, 6, 20): "5.00",
+        },
+    )
+
+    await h.sync.async_run(initial=True)
+
+    # Backfill queried 17..17, lookback batched 18..19 in a single request.
+    assert h.client.daily_ranges == [
+        (date(2026, 6, 17), date(2026, 6, 17)),
+        (date(2026, 6, 18), date(2026, 6, 19)),
+    ]
+    series = h.store.series(SID_ALL)
+    # First three points are the daily fallback totals at local midnight (Warsaw).
+    assert series[0] == (datetime(2026, 6, 17, 0, tzinfo=WARSAW), Decimal("12.50"), Decimal("12.50"))
+    assert series[1] == (datetime(2026, 6, 18, 0, tzinfo=WARSAW), Decimal("14.00"), Decimal("26.50"))
+    assert series[2] == (datetime(2026, 6, 19, 0, tzinfo=WARSAW), Decimal("9.25"), Decimal("35.75"))
+    # Today (20 June) still has 12 complete hourly rows (00:00..11:00) continuing the sum.
+    assert series[3][0] == datetime(2026, 6, 20, 0, tzinfo=WARSAW)
+    assert series[-1][0] == datetime(2026, 6, 20, 11, tzinfo=WARSAW)
+    assert len(series) == 3 + 12
+    assert _sum_never_decreases(series)
+    assert h.sync.status.last_error is None
+    assert energy_sync.diagnostics_block(h.sync, h.host.entry)["counts"]["daily_fallback_days"] == 3
+
+
+async def test_daily_fallback_is_not_called_when_hourly_data_is_present(
+    hass: HomeAssistant,
+) -> None:
+    """Healthy hourly responses never issue extra getAllInfoList requests."""
+    h = _harness(hass, start_date="2026-06-18")
+
+    await h.sync.async_run(initial=True)
+
+    assert h.client.daily_ranges == []
+    assert h.sync.status.daily_fallback_days == 0
+    assert "daily_fallback_days" not in energy_sync.diagnostics_block(h.sync, h.host.entry)["counts"]
+
+
+async def test_daily_fallback_never_runs_for_today(hass: HomeAssistant) -> None:
+    """Today is still in progress: null hourly for today never writes a daily point."""
+    h = _harness(
+        hass,
+        start_date="2026-06-18",
+        days={TODAY: None},
+        daily={TODAY: "8.00"},
+    )
+
+    await h.sync.async_run(initial=True)
+
+    assert h.client.daily_ranges == []
+    starts = [s for s, _, _ in h.store.series(SID_ALL)]
+    assert all(s.astimezone(WARSAW).date() < TODAY for s in starts)
+
+
+async def test_daily_fallback_never_overwrites_or_double_counts_existing_hourly_rows(
+    hass: HomeAssistant,
+) -> None:
+    """When yesterday was synced hourly (as 'today') and hourly later turns null, keep hourly rows."""
+    h = _harness(hass, start_date="2026-06-18")
+    # Day 1: 18, 19, 20 June all return normal hourly data.
+    await h.sync.async_run(initial=True)
+    june_19_before = [
+        (s, state)
+        for s, state, _ in h.store.series(SID_ALL)
+        if s.astimezone(WARSAW).date() == date(2026, 6, 19)
+    ]
+    assert len(june_19_before) == 24
+
+    # Next run: hourly for 19 June disappears (vendor returns data: null),
+    # while getAllInfoList still has a daily total for 19 June.
+    h.client.days[date(2026, 6, 19)] = None
+    h.client.daily = {date(2026, 6, 19): "99.99"}
+    h.store.writes.clear()
+
+    await h.sync.async_run()
+
+    june_19_after = [
+        (s, state)
+        for s, state, _ in h.store.series(SID_ALL)
+        if s.astimezone(WARSAW).date() == date(2026, 6, 19)
+    ]
+    # All 24 hourly rows for 19 June are preserved verbatim (no 99.99 overwrite or double-count).
+    assert june_19_after == june_19_before
+    assert h.store.writes == []
+    assert h.sync.status.daily_fallback_days == 0
+    assert _sum_never_decreases(h.store.series(SID_ALL))
+
+
+async def test_daily_fallback_preserves_partial_hourly_day_after_midnight_rollover(
+    hass: HomeAssistant,
+) -> None:
+    """If yesterday had partial hourly rows (e.g. 00:00..22:00), daily fallback never overwrites them."""
+    h = _harness(
+        hass,
+        start_date="2026-06-19",
+        days={date(2026, 6, 19): hourly_data(date(2026, 6, 19), hours=range(23))},
+    )
+    await h.sync.async_run(initial=True)
+    june_19_before = [
+        (s, state)
+        for s, state, _ in h.store.series(SID_ALL)
+        if s.astimezone(WARSAW).date() == date(2026, 6, 19)
+    ]
+    assert len(june_19_before) == 23
+
+    h.client.days[date(2026, 6, 19)] = None
+    h.client.daily = {date(2026, 6, 19): "99.99"}
+    h.store.writes.clear()
+
+    await h.sync.async_run()
+
+    june_19_after = [
+        (s, state)
+        for s, state, _ in h.store.series(SID_ALL)
+        if s.astimezone(WARSAW).date() == date(2026, 6, 19)
+    ]
+    assert june_19_after == june_19_before
+    assert h.store.writes == []
+    assert h.sync.status.daily_fallback_days == 0
+
+
+async def test_daily_fallback_ignores_days_in_range_that_had_hourly_data(
+    hass: HomeAssistant,
+) -> None:
+    """If lookback has [missing, hourly, missing], daily response for the middle day is ignored."""
+    h = _harness(
+        hass,
+        start_date="2026-06-17",
+        days={
+            date(2026, 6, 17): None,
+            date(2026, 6, 19): None,
+        },
+        daily={
+            date(2026, 6, 17): "11.00",
+            date(2026, 6, 18): "88.00",  # 18 June HAS hourly data — must not be overwritten!
+            date(2026, 6, 19): "13.00",
+        },
+    )
+    # Run lookback directly over 17..19 (pretend today is 20 June, import 17..19 together).
+    await h.sync._async_import_days(
+        [date(2026, 6, 17), date(2026, 6, 18), date(2026, 6, 19)],
+        RULE,
+        SERIAL,
+    )
+
+    series = h.store.series(SID_ALL)
+    june_17 = [row for row in series if row[0].astimezone(WARSAW).date() == date(2026, 6, 17)]
+    june_18 = [row for row in series if row[0].astimezone(WARSAW).date() == date(2026, 6, 18)]
+    june_19 = [row for row in series if row[0].astimezone(WARSAW).date() == date(2026, 6, 19)]
+    assert len(june_17) == 1
+    assert june_17[0][1] == Decimal("11.00")
+    assert len(june_18) == 24
+    assert june_18[0][1] != Decimal("88.00")
+    assert len(june_19) == 1
+    assert june_19[0][1] == Decimal("13.00")
+    assert _sum_never_decreases(series)
+
+
+async def test_daily_fallback_reimport_is_idempotent_and_updates_changed_daily_total(
+    hass: HomeAssistant,
+) -> None:
+    """Second run with unchanged daily total does no write; updated daily total adjusts cleanly."""
+    h = _harness(
+        hass,
+        start_date="2026-06-18",
+        days={date(2026, 6, 18): None, date(2026, 6, 19): None},
+        daily={date(2026, 6, 18): "10.00", date(2026, 6, 19): "12.00"},
+    )
+    await h.sync.async_run(initial=True)
+
+    # Identical second run: no writes.
+    h.store.writes.clear()
+    await h.sync.async_run()
+    assert h.store.writes == []
+
+    # Vendor updates 18 June daily total from 10.00 to 11.50: updates cleanly and shifts sums.
+    h.client.daily = {date(2026, 6, 18): "11.50", date(2026, 6, 19): "12.00"}
+    await h.sync.async_run()
+    series = h.store.series(SID_ALL)
+    assert series[0] == (datetime(2026, 6, 18, 0, tzinfo=WARSAW), Decimal("11.50"), Decimal("11.50"))
+    assert series[1] == (datetime(2026, 6, 19, 0, tzinfo=WARSAW), Decimal("12.00"), Decimal("23.50"))
+    assert _sum_never_decreases(series)
+
+
+async def test_daily_fallback_retryable_error_does_not_advance_backfill_progress(
+    hass: HomeAssistant,
+) -> None:
+    """If getAllInfoList fails transiently during backfill, progress does not advance."""
+    h = _harness(
+        hass,
+        start_date="2026-06-16",
+        days={date(2026, 6, 16): None},
+        daily=EnergyApiError("Energy service error (code=500)", code=500),
+    )
+
+    await h.sync.async_run(initial=True)
+
+    assert CONF_ENERGY_BACKFILL_DAY not in h.host.entry.data
+    assert h.sync.status.last_error == ("api", 500)
+
+
+async def test_manual_import_range_uses_daily_fallback_for_null_hourly_days(
+    hass: HomeAssistant,
+) -> None:
+    """Service-triggered import_range falls back to daily totals for past days with null hourly."""
+    h = _harness(
+        hass,
+        start_date="2026-06-10",
+        days={date(2026, 6, 14): None, date(2026, 6, 15): None},
+        daily={date(2026, 6, 14): "15.00", date(2026, 6, 15): "16.00"},
+    )
+
+    await h.sync.async_import_range(date(2026, 6, 14), date(2026, 6, 15))
+
+    series = h.store.series(SID_ALL)
+    assert series == [
+        (datetime(2026, 6, 14, 0, tzinfo=WARSAW), Decimal("15.00"), Decimal("15.00")),
+        (datetime(2026, 6, 15, 0, tzinfo=WARSAW), Decimal("16.00"), Decimal("31.00")),
+    ]
+
+
+# --- Thermal analysis (/thermal/analysis/result) fallback (#529) ----------------
+
+
+def _thermal_day_payload(
+    day: date,
+    hours: Iterable[int],
+    *,
+    heat_elec: float = 1.0,
+    dhw_elec: float = 0.25,
+    heat_thermal: float = 3.0,
+    dhw_thermal: float = 0.75,
+) -> dict[str, Any]:
+    return {
+        "version": "v2",
+        "totalPowerReport": {
+            "powerReportList": [
+                {
+                    "periodOfTime": f"{day.isoformat()} {hour:02d}:04:15",
+                    "theHeatingPower": heat_elec,
+                    "theHotWaterPower": dhw_elec,
+                    "theRefrigerationPower": 0.0,
+                    "theNoPatternPower": 0.0,
+                    "theHeatingThermal": heat_thermal,
+                    "theHotWaterThermal": dhw_thermal,
+                    "theRefrigerationThermal": 0.0,
+                    "theNoPatternThermal": 0.0,
+                }
+                for hour in hours
+            ]
+        },
+        "totalAuxiliaryRunningReport": {
+            "auxiliaryRunningTimeReportList": [
+                {"periodOfTime": f"{day.isoformat()} 00:04:15", "tbhElectricity": 0.5}
+            ]
+        },
+    }
+
+
+async def test_thermal_fallback_imports_totals_only_when_v3_hourly_and_daily_are_null(
+    hass: HomeAssistant,
+) -> None:
+    """When both v3 hourly and v3 daily return null, fall back to /thermal/analysis/result totals."""
+    from custom_components.iletcomfort.energy_statistics import statistic_id
+    from tests.energy_sync_helpers import APPLIANCE_CODE
+
+    # Lookback: 18, 19, 20 June (TODAY = 20 June, NOW = 12:30 UTC+2 = 10:30 UTC).
+    # 18 & 19 have null v3 hourly + null v3 daily; 20 (today) has null v3 hourly.
+    # Include hour 23 UTC on 19 June to verify range_end expands cleanly for Etc/GMT-1 / Warsaw!
+    h = _harness(
+        hass,
+        start_date="2026-06-18",
+        days={
+            date(2026, 6, 18): None,
+            date(2026, 6, 19): None,
+            date(2026, 6, 20): None,
+        },
+        daily=None,
+        thermal={
+            date(2026, 6, 18): _thermal_day_payload(date(2026, 6, 18), [0, 1]),
+            date(2026, 6, 19): _thermal_day_payload(date(2026, 6, 19), [0, 23]),
+            # Today (20 June): hours 0..10 UTC; NOW is 10:30 UTC, so hour 10 is incomplete and skipped!
+            date(2026, 6, 20): _thermal_day_payload(date(2026, 6, 20), [0, 9, 10]),
+        },
+    )
+
+    await h.sync.async_run(initial=True)
+
+    assert h.client.thermal_days == [date(2026, 6, 18), date(2026, 6, 19), date(2026, 6, 20)]
+    sid_elec_all = statistic_id(APPLIANCE_CODE, Metric.ELECTRICITY, Category.ALL)
+    sid_thermal_all = statistic_id(APPLIANCE_CODE, Metric.THERMAL_ALL_PRODUCE, Category.ALL)
+    sid_elec_heat = statistic_id(APPLIANCE_CODE, Metric.ELECTRICITY, Category.HEAT)
+    sid_elec_dhw = statistic_id(APPLIANCE_CODE, Metric.ELECTRICITY, Category.DHW)
+    sid_elec_tbh = statistic_id(APPLIANCE_CODE, Metric.ELECTRICITY, Category.TBH)
+
+    # Only ALL electricity and ALL thermal are written (no per-category series).
+    assert h.store.series(sid_elec_heat) == []
+    assert h.store.series(sid_elec_dhw) == []
+    assert h.store.series(sid_elec_tbh) == []
+
+    elec = h.store.series(sid_elec_all)
+    assert [s for s, _, _ in elec] == [
+        datetime(2026, 6, 18, 0, tzinfo=UTC),
+        datetime(2026, 6, 18, 1, tzinfo=UTC),
+        datetime(2026, 6, 19, 0, tzinfo=UTC),
+        datetime(2026, 6, 19, 23, tzinfo=UTC),
+        datetime(2026, 6, 20, 0, tzinfo=UTC),
+        datetime(2026, 6, 20, 9, tzinfo=UTC),
+    ]
+    assert all(state == Decimal("1.25") for _, state, _ in elec)
+    assert _sum_never_decreases(elec)
+
+    thermal = h.store.series(sid_thermal_all)
+    assert len(thermal) == 6
+    assert all(state == Decimal("3.75") for _, state, _ in thermal)
+    assert _sum_never_decreases(thermal)
+
+    assert h.sync.status.last_error is None
+    assert h.sync.status.thermal_fallback_days == 3
+    diag = energy_sync.diagnostics_block(h.sync, h.host.entry)["counts"]
+    assert diag["thermal_fallback_days"] == 3
+
+
+async def test_thermal_fallback_is_not_called_when_v3_hourly_or_daily_succeeds(
+    hass: HomeAssistant,
+) -> None:
+    """Healthy v3 hourly or daily responses never trigger /thermal/analysis/result."""
+    h = _harness(
+        hass,
+        start_date="2026-06-18",
+        days={date(2026, 6, 18): None},
+        daily={date(2026, 6, 18): "10.00"},
+        thermal={date(2026, 6, 18): _thermal_day_payload(date(2026, 6, 18), [0, 1])},
+    )
+
+    await h.sync.async_run(initial=True)
+
+    assert h.client.thermal_days == []
+    assert h.sync.status.thermal_fallback_days == 0
+    assert "thermal_fallback_days" not in energy_sync.diagnostics_block(h.sync, h.host.entry)["counts"]
+
+
+async def test_thermal_fallback_error_is_best_effort_and_never_fails_sync(
+    hass: HomeAssistant,
+) -> None:
+    """If /thermal/analysis/result fails (network/HTTP), sync still succeeds cleanly."""
+    from custom_components.iletcomfort.energy_cloud import EnergyTransportError
+
+    h = _harness(
+        hass,
+        start_date="2026-06-17",
+        days={date(2026, 6, 17): None},
+        daily=None,
+        thermal=EnergyTransportError("thermal endpoint unreachable"),
+    )
+
+    await h.sync.async_run(initial=True)
+
+    assert h.client.thermal_days == [date(2026, 6, 17)]
+    assert h.sync.status.last_error is None
+    assert h.host.entry.data[CONF_ENERGY_BACKFILL_DAY] == "2026-06-17"
+    assert h.sync.status.thermal_fallback_days == 0
+
+
+async def test_thermal_fallback_reimport_is_idempotent_and_handles_hour_23_on_last_day(
+    hass: HomeAssistant,
+) -> None:
+    """Repeated runs with identical thermal data perform zero writes; hour 23 on last day works."""
+    h = _harness(
+        hass,
+        start_date="2026-06-10",
+        days={date(2026, 6, 15): None},
+        daily=None,
+        thermal={date(2026, 6, 15): _thermal_day_payload(date(2026, 6, 15), [0, 23])},
+    )
+
+    await h.sync.async_import_range(date(2026, 6, 15), date(2026, 6, 15))
+    assert len(h.store.series(SID_ALL)) == 2
+    assert h.store.series(SID_ALL)[-1][0] == datetime(2026, 6, 15, 23, tzinfo=UTC)
+
+    h.store.writes.clear()
+    await h.sync.async_import_range(date(2026, 6, 15), date(2026, 6, 15))
+    assert h.store.writes == []
+
+
+async def test_thermal_fallback_mixed_with_v3_deduplicates_hour_23_in_favor_of_v3(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In Etc/GMT-1, day D's v3 00:00 (= D-1 23:00Z) wins over day D-1's thermal 23:00Z."""
+    monkeypatch.setattr(energy_sync, "LABEL_TIME_RULE", energy_sync.CANDIDATE_RULE_FIXED_UTC1)
+    # 19 June uses thermal fallback (including 23:00Z = 1.25 kWh);
+    # 20 June has normal v3 hourly data (00:00 UTC+1 = 19 June 23:00Z = 0.01 kWh).
+    h = _harness(
+        hass,
+        start_date="2026-06-19",
+        days={date(2026, 6, 19): None},
+        daily=None,
+        thermal={date(2026, 6, 19): _thermal_day_payload(date(2026, 6, 19), [0, 23])},
+    )
+
+    await h.sync.async_run(initial=True)
+
+    assert h.sync.status.last_error is None
+    by_start = {s: state for s, state, _ in h.store.series(SID_ALL)}
+    # 19 June 00:00Z comes from thermal (1.25); 19 June 23:00Z comes from v3 (7.00), no ValueError.
+    assert by_start[datetime(2026, 6, 19, 0, tzinfo=UTC)] == Decimal("1.25")
+    assert by_start[datetime(2026, 6, 19, 23, tzinfo=UTC)] == Decimal("7.00")
+
+
+async def test_thermal_fallback_adjacent_missing_past_days_hour_23_does_not_collide_with_daily(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Adjacent missing_past days with thermal 23:00Z never trigger daily_fallback_days or drops."""
+    monkeypatch.setattr(energy_sync, "LABEL_TIME_RULE", energy_sync.CANDIDATE_RULE_FIXED_UTC1)
+    h = _harness(
+        hass,
+        start_date="2026-06-18",
+        days={date(2026, 6, 18): None, date(2026, 6, 19): None, date(2026, 6, 20): None},
+        daily=None,
+        thermal={
+            date(2026, 6, 18): _thermal_day_payload(date(2026, 6, 18), [0, 23]),
+            date(2026, 6, 19): _thermal_day_payload(date(2026, 6, 19), [0, 23]),
+            date(2026, 6, 20): _thermal_day_payload(date(2026, 6, 20), [0]),
+        },
+    )
+
+    await h.sync.async_run(initial=True)
+
+    assert h.sync.status.daily_fallback_days == 0
+    assert h.sync.status.thermal_fallback_days == 3
+    starts = [s for s, _, _ in h.store.series(SID_ALL)]
+    assert datetime(2026, 6, 18, 23, tzinfo=UTC) in starts
+    assert datetime(2026, 6, 19, 23, tzinfo=UTC) in starts
+
+    # Re-import must preserve 18 June 23:00Z and perform zero writes.
+    h.store.writes.clear()
+    await h.sync.async_run()
+    assert h.store.writes == []
+    assert datetime(2026, 6, 18, 23, tzinfo=UTC) in [s for s, _, _ in h.store.series(SID_ALL)]
+
+
+async def test_thermal_fallback_does_not_overwrite_existing_v3_hourly_rows(
+    hass: HomeAssistant,
+) -> None:
+    """If v3 hourly later turns null for a day already stored from v3, thermal never overwrites it."""
+    h = _harness(hass, start_date="2026-06-18")
+    await h.sync.async_run(initial=True)
+    before = {s: state for s, state, _ in h.store.series(SID_ALL)}
+
+    h.client.days[date(2026, 6, 19)] = None
+    h.client.daily = None
+    h.client.thermal = {
+        date(2026, 6, 19): _thermal_day_payload(date(2026, 6, 19), range(24), heat_elec=9.99)
+    }
+    h.store.writes.clear()
+
+    await h.sync.async_run()
+
+    after = {s: state for s, state, _ in h.store.series(SID_ALL)}
+    assert after == before
+    assert h.store.writes == []
+    assert h.sync.status.thermal_fallback_days == 0
+
+
+async def test_thermal_fallback_skips_clients_without_support_or_method(
+    hass: HomeAssistant,
+) -> None:
+    """Clients with supports_thermal_analysis=False or no method incur zero sleep or request bumps."""
+    h = _harness(
+        hass,
+        start_date="2026-06-18",
+        days={date(2026, 6, 18): None},
+        daily=None,
+    )
+    h.client.supports_thermal_analysis = False  # type: ignore[attr-defined]
+
+    await h.sync.async_run(initial=True)
+
+    assert h.client.thermal_days == []
+    assert h.sync.status.last_error is None
+    # Calls: start + 3 hourly + 1 daily = 5 (no thermal call)
+    assert h.sync.status.requests == 5
+
+
+async def test_thermal_fallback_skips_today_before_first_utc_hour_completes(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Between 23:00Z and 01:00Z, today has no complete UTC hour yet so thermal is not queried."""
+    monkeypatch.setattr(energy_sync, "LABEL_TIME_RULE", energy_sync.CANDIDATE_RULE_FIXED_UTC1)
+    h = _harness(
+        hass,
+        start_date="2026-06-18",
+        days={date(2026, 6, 20): None},
+        daily=None,
+        thermal={date(2026, 6, 20): _thermal_day_payload(date(2026, 6, 20), [0])},
+    )
+    # 00:30 UTC on 20 June (= 01:30 UTC+1, so today is 20 June, but 00:00Z..01:00Z is not done).
+    h.now = datetime(2026, 6, 20, 0, 30, tzinfo=UTC)
+
+    await h.sync.async_run(initial=True)
+
+    assert h.client.thermal_days == []

@@ -23,7 +23,8 @@ from __future__ import annotations
 import dataclasses
 from typing import Any
 
-from ...api import (
+from ..codecs import decode_signed_i8, mask_tail_bytes
+from ..its import (
     MODE_HEAT,
     MODE_OFF,
     STATUS_MODE_COOL,
@@ -34,8 +35,7 @@ from ...api import (
     ITSStatus,
     valid_u16_counter,
 )
-from ...c3_basic import C3BasicStatus, decode_c3_basic
-from ..codecs import decode_signed_i8, mask_tail_bytes
+from .c3_basic import C3BasicStatus, decode_c3_basic
 
 ATW_DHW_SETPOINT_INDEX = 8
 ATW_ZONE1_SETPOINT_X2_INDEX = 9
@@ -339,7 +339,6 @@ def _atw_schedule_block_is_valid(raw_body: bytes, mask_offset: int) -> bool | No
     """
     if raw_body[mask_offset] > 0x3F:
         return None
-    idle_headers: set[tuple[int, int]] = set()
     has_active_slot = False
     first_slot = mask_offset + 1
     for offset in range(
@@ -354,22 +353,18 @@ def _atw_schedule_block_is_valid(raw_body: bytes, mask_offset: int) -> bool | No
         if tag not in _ATW_ACTIVE_SCHEDULE_TAGS:
             return None
         if is_idle:
-            # Empty unconfigured slots (e.g. Kanion Ecospar 171H120F) encode 03 00 00 00 00 00.
+            # Empty unconfigured slots (e.g. Kanion Ecospar 171H120F) encode 03 00 00 00 00 00,
+            # idle mode-0x05 slots (e.g. AIWA 171H120F #530) encode 05 18 00 00 00 00,
+            # and disabled schedules can retain 3+ distinct per-slot temperatures (#508).
             if not (0 <= val <= 0x50):
                 return None
-        elif not (0 < val <= 0x50):
-            return None
-        if not (
-            start_h <= 23 and start_m <= 59 and end_h <= 23 and end_m <= 59
-        ):
-            return None
-        if is_idle:
-            if tag not in _ATW_TEMPLATE_MODE_TAGS:
-                return None
-            idle_headers.add((tag, val))
-            if len(idle_headers) > 2:
-                return None
         else:
+            if not (0 < val <= 0x50):
+                return None
+            if not (
+                start_h <= 23 and start_m <= 59 and end_h <= 23 and end_m <= 59
+            ):
+                return None
             has_active_slot = True
     return has_active_slot
 

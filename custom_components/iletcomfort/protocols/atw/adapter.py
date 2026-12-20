@@ -5,12 +5,16 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 
-from ...api import ITSSensors, ITSStatus
-from ...c3_basic import C3BasicStatus
 from ...commands import HeatPumpCommand
-from ..adapter import BaseProtocolAdapter
-from ..base import DialectStateView
-from ..probes import CounterSource, OptionalProbe, OverlayContext, ProbeOutcome
+from ..base import BaseProtocolAdapter, DialectStateView
+from ..codecs import DEVICE_TYPE_C3
+from ..its import ITSSensors, ITSStatus
+from ..probes import (
+    CounterSourceDecision,
+    OptionalProbe,
+    OverlayContext,
+    ProbeOutcome,
+)
 from ..profile import ModelProfile
 from ..push_energy import PushEnergyRules
 from ..views import (
@@ -21,15 +25,18 @@ from ..views import (
     ViewContext,
 )
 from ..write import WriteContext, WritePlan
+from .c3_basic import C3BasicStatus
 from .control import (
     ATW_DHW_FALLBACK_RANGE,
-    atw_climate_temp_bounds,
     atw_climate_view,
     atw_dhw_target_range,
     atw_zone2_climate_view,
     plan_atw_write,
 )
 from .decode import (
+    ATW_UNIT_PARAMS_MASK_START,
+    ATW_UNIT_PARAMS_SUBTYPE,
+    AtwFeatureStatus,
     _atw_reports_no_dhw,
     _is_27_byte_atw_status,
     _is_rotenso_atw_status,
@@ -38,11 +45,11 @@ from .decode import (
     atw_heating_active,
     atw_sensors_are_placeholder,
     decode_atw_status,
+    mask_atw_unit_params_serial,
 )
 from .energy import (
     ATW_PUSH_ENERGY,
-    atw_counter_source_candidate,
-    atw_counter_source_final,
+    atw_counter_source_decision,
 )
 from .overlays import (
     ATW_PROBE_CATALOGUE,
@@ -63,8 +70,12 @@ class AtwAdapter(BaseProtocolAdapter):
     # C3 basic writes are opt-in: validated on one 171H120F variant only.
     offers_c3_basic_control = True
     supports_primary_push = True
+    baseline_diagnostic_keys: tuple[str, ...] = (
+        *(f"atw_{f.name}" for f in dataclasses.fields(AtwFeatureStatus)),
+        "c3_basic",
+    )
+    baseline_diagnostic_order: int = 20
     probe_catalogue: tuple[OptionalProbe, ...] = ATW_PROBE_CATALOGUE
-    dhw_default_target_range: tuple[float, float] | None = ATW_DHW_FALLBACK_RANGE
 
     def decode_status(self, status: ITSStatus) -> ITSStatus:
         return decode_atw_status(status.raw_body)
@@ -118,13 +129,10 @@ class AtwAdapter(BaseProtocolAdapter):
             context=context,
         )
 
-    def counter_source_candidate(
+    def counter_source_decision(
         self, probe_outcomes: Mapping[int, ProbeOutcome]
-    ) -> CounterSource | None:
-        return atw_counter_source_candidate(probe_outcomes)
-
-    def counter_source_final(self, probe_outcomes: Mapping[int, ProbeOutcome]) -> bool:
-        return atw_counter_source_final(probe_outcomes)
+    ) -> CounterSourceDecision | None:
+        return atw_counter_source_decision(probe_outcomes)
 
     def describe_variant(self, status: ITSStatus | None) -> str:
         body = bytes(status.raw_body) if status is not None and status.raw_body else b""
@@ -136,7 +144,7 @@ class AtwAdapter(BaseProtocolAdapter):
             return "atw_rotenso_25_byte"
         return f"atw_{len(body)}_byte"
 
-    def climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
+    def _climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
         if sensors is None:
             return None
         if sensors.raw_body[:1] == b"\x10" and sensors.twout_temp is not None:
@@ -145,10 +153,28 @@ class AtwAdapter(BaseProtocolAdapter):
             return None
         return sensors.th_temp
 
-    def climate_temp_bounds(
-        self, status: ITSStatus | None, set_mode: int | None
-    ) -> tuple[float, float]:
-        return atw_climate_temp_bounds(status, set_mode)
+    def has_extended_telemetry(self, raw_frames: Mapping[int, bytes]) -> bool:
+        return 0x10 in raw_frames
+
+    def has_energy_frame(self, raw_frames: Mapping[int, bytes]) -> bool:
+        return 0x10 in raw_frames or 0x04 in raw_frames
+
+    def redact_frame(self, frame: bytes) -> bytes:
+        if len(frame) < 12 or frame[0] != 0xAA or frame[2] != DEVICE_TYPE_C3:
+            return frame
+        body = frame[10:-1]
+        # KJRH-120L 0x10 replies start with 10 FE and are masked by Kjrh120lAdapter
+        # from body[140] so live power fields at body[102..137] stay intact (#413).
+        if (
+            body[:1] == bytes([ATW_UNIT_PARAMS_SUBTYPE])
+            and body[1:2] != b"\xfe"
+            and len(body) > ATW_UNIT_PARAMS_MASK_START
+        ):
+            return frame[:10] + mask_atw_unit_params_serial(body) + frame[-1:]
+        return frame
+
+    def is_scannable_sensors_frame(self, body: bytes) -> bool:
+        return bool(body) and body[:1] != bytes([ATW_UNIT_PARAMS_SUBTYPE])
 
     def climate_view(self, status: ITSStatus | None, ctx: ViewContext) -> ClimateView:
         return atw_climate_view(status, ctx)
@@ -158,10 +184,7 @@ class AtwAdapter(BaseProtocolAdapter):
     ) -> ClimateView:
         return atw_zone2_climate_view(status, ctx)
 
-    def c3_basic(self, status: ITSStatus | None) -> C3BasicStatus | None:
-        return atw_c3_basic(status)
-
-    def dhw_target_temp(self, status: ITSStatus) -> float | None:
+    def _dhw_target_temp(self, status: ITSStatus) -> float | None:
         basic = atw_c3_basic(status)
         return float(basic.dhw_target) if isinstance(basic, C3BasicStatus) else None
 
@@ -199,6 +222,7 @@ class AtwAdapter(BaseProtocolAdapter):
                 float(basic.zone1_target) if basic.zone1_water_temp else basic.room_target
             )
         return DialectStateView(
+            climate_current_temperature=self._climate_current_temperature(sensors),
             dhw_active=features.dhw_active,
             heating_active=atw_heating_active(features),
             reported_silent_level=features.silent_level,
@@ -219,14 +243,14 @@ class AtwAdapter(BaseProtocolAdapter):
             zone2_curve_enabled=basic.zone2_curve if basic is not None else None,
             dhw_power=basic.dhw_power if basic is not None else None,
             fast_dhw_enabled=basic.fast_dhw if basic is not None else None,
-            dhw_target_temp=self.dhw_target_temp(status),
+            dhw_target_temp=self._dhw_target_temp(status),
             dhw_target_range=atw_dhw_target_range(basic),
         )
 
     def entity_capabilities(
         self, status: ITSStatus | None, ctx: ViewContext
     ) -> EntityCapabilities:
-        basic = self.c3_basic(status)
+        basic = atw_c3_basic(status)
         controllable = basic if ctx.c3_basic_control else None
         control = controllable is not None
         double_zone = basic is not None and basic.double_zone
@@ -277,6 +301,7 @@ class AtwAdapter(BaseProtocolAdapter):
             ibh_running=EntitySupport(
                 exists=True, possible=True, available=ctx.push_live
             ),
+            dhw_default_target_range=ATW_DHW_FALLBACK_RANGE,
         )
 
     def plan_write(self, command: HeatPumpCommand, ctx: WriteContext) -> WritePlan:

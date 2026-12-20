@@ -22,12 +22,18 @@ from custom_components.iletcomfort.const import (
 )
 from custom_components.iletcomfort.coordinator import ILetComfortCoordinator
 from custom_components.iletcomfort.error_codes import ERROR_CODES
-from custom_components.iletcomfort.select import ILetComfortMuteSelect
+from custom_components.iletcomfort.select import (
+    MUTE_SELECT_DESCRIPTION,
+    ILetComfortSelect,
+)
 from custom_components.iletcomfort.sensor import (
     SENSOR_DESCRIPTIONS,
     ILetComfortSensor,
 )
-from custom_components.iletcomfort.switch import ILetComfortBoostSwitch
+from custom_components.iletcomfort.switch import (
+    BOOST_SWITCH_DESCRIPTION,
+    ILetComfortSwitch,
+)
 from tests.snapshot_helpers import make_state
 
 
@@ -61,8 +67,8 @@ def test_all_platforms_share_one_device(hass: HomeAssistant):
         ILetComfortSensor(coord, SENSOR_DESCRIPTIONS[0]),
         ILetComfortBinarySensor(coord, BINARY_SENSOR_DESCRIPTIONS[0]),
         ILetComfortClimate(coord),
-        ILetComfortBoostSwitch(coord),
-        ILetComfortMuteSelect(coord),
+        ILetComfortSwitch(coord, BOOST_SWITCH_DESCRIPTION),
+        ILetComfortSelect(coord, MUTE_SELECT_DESCRIPTION),
     ]
 
     expected_identifiers = {(DOMAIN, "APPL1")}
@@ -180,13 +186,15 @@ def test_error_binary_sensor_follows_a_decoded_code(hass: HomeAssistant):
 
 def test_entities_return_none_when_coordinator_data_is_none(hass: HomeAssistant):
     """Principle P2: unknown coordinator data renders as None, never False or Off (#425)."""
-    from custom_components.iletcomfort.select import ILetComfortMuteSelect
-    from custom_components.iletcomfort.switch import ILetComfortBoostSwitch
+    from custom_components.iletcomfort.switch import (
+        BOOST_SWITCH_DESCRIPTION,
+        ILetComfortSwitch,
+    )
 
     coord = _coordinator(hass)
     coord.data = None
     desc = next(d for d in BINARY_SENSOR_DESCRIPTIONS if d.key == "error")
 
     assert ILetComfortBinarySensor(coord, desc).is_on is None
-    assert ILetComfortBoostSwitch(coord).is_on is None
-    assert ILetComfortMuteSelect(coord).current_option is None
+    assert ILetComfortSwitch(coord, BOOST_SWITCH_DESCRIPTION).is_on is None
+    assert ILetComfortSelect(coord, MUTE_SELECT_DESCRIPTION).current_option is None

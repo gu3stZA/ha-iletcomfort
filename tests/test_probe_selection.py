@@ -127,6 +127,15 @@ EXPECTED_ALL_OK: dict[str, list[str]] = {
     "atw_kanion_ecospar_25byte_empty_slot_schedule_mitestojanov": [
         "unit", "hmi", "silent", "eco",
     ],
+    "atw_york_27byte_75byte_idle_three_temps_issue508": [
+        "unit", "hmi", "silent", "eco",
+    ],
+    "atw_aiwa_25byte_38byte_idle_05_schedule_issue530": [
+        "unit", "hmi", "silent", "eco",
+    ],
+    "atw_kaisai_000h120f_25byte_active_schedule_issue556": [
+        "unit", "hmi", "silent", "eco",
+    ],
     "standard_issue11_msc70d2n8a": [],
     "aquapura_issue12_tank_temp_in_box_bottom": [],
     "aquapura_issue12_real_capture_v060": [],
@@ -140,6 +149,7 @@ EXPECTED_ALL_OK: dict[str, list[str]] = {
     "kjrh120l_dual_snapshot_b_zone1_off_issue148": [],
     "kjrh120l_dual_issue142_keramys_v0183": ["kjrh_silent"],
     "kjrh120l_dual_inventor_0x10_0x0a_issue131": ["kjrh_silent"],
+    "kjrh120l_dual_inventor_0x10_0x0a_dec16_issue131": ["kjrh_silent"],
 }
 
 _SHORT = {
@@ -255,9 +265,9 @@ async def test_rejected_0x10_disables_it_and_never_queries_0x0a(
     assert first == [name for name in expected if name != "hmi"]
     assert second == [name for name in expected if name not in ("unit", "hmi")]
     if "unit" in expected:
-        assert coord.capabilities.probe("atw_unit_params").supported is False
+        assert coord.probe_runner.probe("atw_unit_params").supported is False
     else:
-        assert coord.capabilities.probe("atw_unit_params").supported is None
+        assert coord.probe_runner.probe("atw_unit_params").supported is None
 
 
 @pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
@@ -276,7 +286,7 @@ async def test_every_probe_rejected_disables_all_for_the_session(
     expected = EXPECTED_ALL_OK[case["id"]]
     assert first == [name for name in expected if name != "hmi"]
     assert _probe_calls(client) == []
-    probes = coord.capabilities.probes_as_dict()
+    probes = coord.probe_runner.probes_as_dict()
     assert probes["0x0a_hmi_params"]["supported"] is None
     for key, names in (
         ("0x10_unit_params", ("unit",)),
@@ -310,7 +320,7 @@ async def test_transient_error_after_support_keeps_cached_frame(
             assert second.raw_frames[subtype] == first.raw_frames[subtype]
         else:
             assert subtype not in second.raw_frames
-    probes = coord.capabilities.probes_as_dict()
+    probes = coord.probe_runner.probes_as_dict()
     for key, names in (
         ("0x10_unit_params", ("unit",)),
         ("0x0a_hmi_params", ("hmi",)),
@@ -336,6 +346,7 @@ EXPECTED_LATCH = {
     "kjrh120l_dual_snapshot_a_issue148": True,
     "kjrh120l_dual_issue142_keramys_v0183": True,
     "kjrh120l_dual_inventor_0x10_0x0a_issue131": True,
+    "kjrh120l_dual_inventor_0x10_0x0a_dec16_issue131": True,
 }
 
 
@@ -367,6 +378,7 @@ async def test_kjrh120l_latch_flag_ignored_on_other_models(
     ("sn8", "offered"),
     [
         ("171H120F", True),
+        ("000H120F", True),
         ("17100003", False),
         ("17100007", False),
         ("171000AU", False),
@@ -411,6 +423,9 @@ EXPECTED_PLACEHOLDER_FLAG: dict[str, bool | None] = {
     "atw_inventor_ats04s_25byte_zone1_off_gerocash": True,
     "atw_inventor_ats04s_25byte_zone1_on_gerocash": True,
     "atw_kanion_ecospar_25byte_empty_slot_schedule_mitestojanov": True,
+    "atw_york_27byte_75byte_idle_three_temps_issue508": True,
+    "atw_aiwa_25byte_38byte_idle_05_schedule_issue530": True,
+    "atw_kaisai_000h120f_25byte_active_schedule_issue556": True,
     "standard_issue11_msc70d2n8a": None,
     "aquapura_issue12_tank_temp_in_box_bottom": None,
     "aquapura_issue12_real_capture_v060": None,
@@ -420,6 +435,7 @@ EXPECTED_PLACEHOLDER_FLAG: dict[str, bool | None] = {
     "kjrh120l_dual_snapshot_b_zone1_off_issue148": None,
     "kjrh120l_dual_issue142_keramys_v0183": None,
     "kjrh120l_dual_inventor_0x10_0x0a_issue131": None,
+    "kjrh120l_dual_inventor_0x10_0x0a_dec16_issue131": None,
 }
 
 
@@ -446,7 +462,7 @@ async def test_energy_push_only_overlays_on_energy_notify_dialects(
 
     push_energy(coord, ENERGY_0X04)
 
-    accepts = case["sn8"] == "171H120F"
+    accepts = case["expected_profile"] == "atw"
     assert coord._last_push_status_at is not None
     if accepts:
         assert coord.data is not before
@@ -461,9 +477,11 @@ async def test_energy_push_only_overlays_on_energy_notify_dialects(
     ("before", "after", "invalidated"),
     [
         (None, "171H120F", True),
+        (None, "000H120F", True),
         ("171H120F", None, True),
         (None, "XXXXXXXX", False),  # both resolve to the default dialect
         ("171H120F", "171H120F", False),
+        ("171H120F", "000H120F", False),  # both resolve to the ATW dialect
         (None, "17100003", True),
     ],
 )
@@ -476,7 +494,7 @@ async def test_dialect_change_after_metadata_fetch_invalidates_caches(
     coord, client, _manager = _make_coordinator(hass, case, sn8=before)
     sentinel = MagicMock()
     coord.data = sentinel
-    coord.capabilities.probe("atw_unit_params").mark_unsupported("earlier")
+    coord.probe_runner.probe("atw_unit_params").mark_unsupported("earlier")
     coord.probe_runner.last_frames[0x10] = b"\x10stale"
 
     async def _fetch_meta() -> None:
@@ -496,18 +514,18 @@ async def test_dialect_change_after_metadata_fetch_invalidates_caches(
     if invalidated:
         assert seen["data_at_query"] is None
         assert coord.probe_runner.last_frames.get(0x10) != b"\x10stale"
-        assert coord.capabilities.probe("atw_unit_params").error != "earlier"
+        assert coord.probe_runner.probe("atw_unit_params").error != "earlier"
     else:
         assert seen["data_at_query"] is sentinel
         assert coord.probe_runner.last_frames[0x10] == b"\x10stale"
-        assert coord.capabilities.probe("atw_unit_params").supported is False
+        assert coord.probe_runner.probe("atw_unit_params").supported is False
 
 
 def test_every_optional_probe_names_a_client_fetcher_and_a_probe_state() -> None:
     """Guard the probe keys the coordinator resolves (#110 review, #348).
 
     A dialect decides *which* optional subtypes to probe and names the client
-    method (``fetcher``) and the ``DeviceCapabilities`` key (``capability``)
+    method (``fetcher``) and the ``OptionalProbeRunner`` key (``capability``)
     for each. A wrong name would raise AttributeError or KeyError in ``_poll`` and fail
     every poll, so every probe any registered adapter can return for any
     corpus capture must name a real client method and a ``ProbeState``, must
@@ -516,14 +534,14 @@ def test_every_optional_probe_names_a_client_fetcher_and_a_probe_state() -> None
     the catalogue too.
     """
     from custom_components.iletcomfort.api import ILetComfortClient
-    from custom_components.iletcomfort.capabilities import (
-        DeviceCapabilities,
+    from custom_components.iletcomfort.probe_runner import (
+        OptionalProbeRunner,
         ProbeState,
     )
     from custom_components.iletcomfort.protocols import _ADAPTERS
 
-    assert callable(ILetComfortClient.query_optional_probe)
-    capabilities = DeviceCapabilities()
+    assert callable(ILetComfortClient.async_query_optional_probe)
+    runner = OptionalProbeRunner()
     seen: set[int] = set()
     for adapter in _ADAPTERS.values():
         catalogue = set(adapter.probe_catalogue)
@@ -531,7 +549,7 @@ def test_every_optional_probe_names_a_client_fetcher_and_a_probe_state() -> None
         for regular in (False, True):
             assert set(adapter.reusable_subtypes(regular_polling=regular)) <= catalogued
         for spec in catalogue:
-            assert isinstance(capabilities.probe(spec.capability), ProbeState)
+            assert isinstance(runner.probe(spec.capability), ProbeState)
             if spec.validate is not None:
                 assert callable(spec.validate)
             if spec.sanitize is not None:

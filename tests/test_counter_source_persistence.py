@@ -35,8 +35,8 @@ from custom_components.iletcomfort.const import (
     REGION_US,
 )
 from custom_components.iletcomfort.coordinator import ILetComfortCoordinator
-from custom_components.iletcomfort.counter_source import Latched
 from custom_components.iletcomfort.protocols import HeatPumpState, get_adapter
+from custom_components.iletcomfort.telemetry_merge import Latched
 from tests.probe_helpers import bind_optional_probes
 from tests.push_helpers import push_energy, push_link, start_fake_push
 
@@ -104,7 +104,9 @@ def _coordinator(
         coordinator = ILetComfortCoordinator(hass, entry)
     coordinator.appliance_meta = dict(meta) if sn8 is not None else None
     client = cls.return_value
-    client.list_appliances.return_value = [dict(meta)] if sn8 is not None else []
+    client.async_list_appliances = AsyncMock(
+        return_value=[dict(meta)] if sn8 is not None else []
+    )
     client.async_query_status = AsyncMock(
         return_value=get_adapter(ATW_SN8).decode_status(
             ITSStatus(raw_body=_frame(case_id, "0x01"))
@@ -129,7 +131,7 @@ def _coordinator(
 async def _refresh(coordinator: ILetComfortCoordinator) -> HeatPumpState:
     with (
         patch("custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()),
-        patch.object(coordinator, "schedule_push_sync"),
+        patch.object(coordinator.push_supervisor, "schedule_sync"),
     ):
         state = await coordinator._async_update_data()
     coordinator.async_set_updated_data(state)
@@ -344,7 +346,7 @@ async def test_a_stored_source_is_restored_when_the_model_code_arrives_late(
     client.async_query_sensors.return_value = ITSSensors(raw_body=_TELEMETRY_0x02)
     await _refresh(coordinator)
     meta = {"applianceCode": APPLIANCE_CODE, "sn8": ATW_SN8}
-    client.list_appliances.return_value = [meta]
+    client.async_list_appliances = AsyncMock(return_value=[meta])
     await _refresh(coordinator)
 
     # The stored "push" latches once the model code is known.

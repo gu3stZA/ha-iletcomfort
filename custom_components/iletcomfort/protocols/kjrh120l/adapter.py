@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 
-from ...api import ITSSensors, ITSStatus
 from ...commands import HeatPumpCommand
-from ..adapter import BaseProtocolAdapter
-from ..base import DialectStateView
+from ..base import BaseProtocolAdapter, DialectStateView
+from ..codecs import DEVICE_TYPE_C3
+from ..its import ITSSensors, ITSStatus
 from ..probes import OptionalProbe, OverlayContext
 from ..profile import ModelProfile
 from ..views import ClimateView, EntityCapabilities, EntitySupport, ViewContext
 from ..write import WriteContext, WritePlan
 from .control import (
-    KJRH120L_TEMP_MAX,
-    KJRH120L_TEMP_MIN,
     build_kjrh120l_query,
     kjrh120l_climate_view,
     kjrh120l_dhw_range,
@@ -26,6 +25,7 @@ from .control import (
 from .decode import (
     KJRH120L_DHW_TEMP_MAX,
     KJRH120L_DHW_TEMP_MIN,
+    KJRH120L_HEADER_MARKER,
     KJRH120L_HMI_PARAMS_MIN_LEN,
     KJRH120L_HMI_PARAMS_SUBTYPE,
     KJRH120L_RUN_MODE_AUTO,
@@ -33,8 +33,10 @@ from .decode import (
     KJRH120L_RUN_MODE_HEAT,
     KJRH120L_SILENT_MIN_LEN,
     KJRH120L_SILENT_SUBTYPE,
+    KJRH120L_UNIT_PARAMS_MASK_START,
     KJRH120L_UNIT_PARAMS_MIN_LEN,
     KJRH120L_UNIT_PARAMS_SUBTYPE,
+    Kjrh120lStatus,
     apply_kjrh120l_hmi_params,
     apply_kjrh120l_silent,
     apply_kjrh120l_unit_params,
@@ -98,14 +100,11 @@ class Kjrh120lAdapter(BaseProtocolAdapter):
 
     profile = ModelProfile.KJRH120L
     probe_catalogue: tuple[OptionalProbe, ...] = KJRH120L_PROBE_CATALOGUE
-    dhw_default_target_range: tuple[float, float] | None = (
-        float(KJRH120L_DHW_TEMP_MIN),
-        float(KJRH120L_DHW_TEMP_MAX),
-    )
     latches_zone1_capability = True
-    # Silent is status body[21] only; the legacy ITS ctrl_flag is not decoded
-    # for this controller, so a body without body[21] reads unknown.
-    legacy_silent_flag = False
+    baseline_diagnostic_keys: tuple[str, ...] = tuple(
+        f"kjrh120l_{f.name}" for f in dataclasses.fields(Kjrh120lStatus)
+    )
+    baseline_diagnostic_order: int = 10
 
     def build_query(self, subtype: int) -> str:
         return build_kjrh120l_query(subtype)
@@ -186,7 +185,7 @@ class Kjrh120lAdapter(BaseProtocolAdapter):
             return "kjrh120l_unclassified"
         return "kjrh120l_dual" if kjrh120l_has_zone1(body) else "kjrh120l_pure_dhw"
 
-    def climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
+    def _climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
         if sensors is None:
             return None
         # Prefer leaving-water outlet temperature (matching ATW 0x10 and
@@ -195,20 +194,24 @@ class Kjrh120lAdapter(BaseProtocolAdapter):
             return sensors.twout_temp
         return sensors.twin_temp
 
-    def climate_temp_bounds(
-        self, status: ITSStatus | None, set_mode: int | None
-    ) -> tuple[float, float]:
-        return float(KJRH120L_TEMP_MIN), float(KJRH120L_TEMP_MAX)
+    def has_extended_telemetry(self, raw_frames: Mapping[int, bytes]) -> bool:
+        return KJRH120L_UNIT_PARAMS_SUBTYPE in raw_frames
 
-    def has_dual_zone_dhw(
-        self, status: ITSStatus | None, zone1_latched: bool
-    ) -> bool:
-        return kjrh120l_is_dual(status, zone1_latched)
+    def redact_frame(self, frame: bytes) -> bytes:
+        if len(frame) < 12 or frame[0] != 0xAA or frame[2] != DEVICE_TYPE_C3:
+            return frame
+        body = frame[10:-1]
+        if (
+            body[:2] == bytes([KJRH120L_UNIT_PARAMS_SUBTYPE, KJRH120L_HEADER_MARKER])
+            and len(body) > KJRH120L_UNIT_PARAMS_MASK_START
+        ):
+            return frame[:10] + mask_kjrh120l_unit_params_serial(body) + frame[-1:]
+        return frame
 
     def climate_view(self, status: ITSStatus | None, ctx: ViewContext) -> ClimateView:
         return kjrh120l_climate_view(status, ctx)
 
-    def dhw_target_temp(self, status: ITSStatus) -> float | None:
+    def _dhw_target_temp(self, status: ITSStatus) -> float | None:
         dhw_setpoint = kjrh120l_status(status).dhw_setpoint
         if dhw_setpoint is not None:
             return dhw_setpoint
@@ -240,6 +243,7 @@ class Kjrh120lAdapter(BaseProtocolAdapter):
         else:
             silent_level = 2 if sensors.mute_level == 1 else 1
         return DialectStateView(
+            climate_current_temperature=self._climate_current_temperature(sensors),
             outdoor_temp=kjrh.outdoor_temp,
             silent_level=silent_level,
             silent_enabled=kjrh.silent,
@@ -252,7 +256,7 @@ class Kjrh120lAdapter(BaseProtocolAdapter):
             dhw_power=kjrh.dhw_power,
             fast_dhw_enabled=kjrh.fast_dhw,
             tbh_enabled=kjrh.tbh,
-            dhw_target_temp=self.dhw_target_temp(status),
+            dhw_target_temp=self._dhw_target_temp(status),
             dhw_target_range=dhw_target_range,
         )
 
@@ -270,6 +274,10 @@ class Kjrh120lAdapter(BaseProtocolAdapter):
                 exists=latched, possible=True, available=latched, writable=True
             ),
             kjrh120l_zone1_target=kjrh120l_zone1_target_support(status, latched),
+            dhw_default_target_range=(
+                float(KJRH120L_DHW_TEMP_MIN),
+                float(KJRH120L_DHW_TEMP_MAX),
+            ),
         )
 
     def plan_write(self, command: HeatPumpCommand, ctx: WriteContext) -> WritePlan:

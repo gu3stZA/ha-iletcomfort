@@ -5,19 +5,13 @@ from __future__ import annotations
 import dataclasses
 from typing import Any
 
-from ..api import (
-    MODE_HEAT,
-    MODE_OFF,
-    TEMP_RANGES,
-    ApiError,
-    ITSSensors,
-    ITSStatus,
-)
-from ..c3_frame import DEVICE_TYPE_C3, TEMP_OFFSET, build_c3_query
 from ..commands import (
     HeatPumpCommand,
 )
-from .adapter import BaseProtocolAdapter
+from ..dollin_protocol import ApiError
+from .base import BaseProtocolAdapter
+from .codecs import DEVICE_TYPE_C3, TEMP_OFFSET, build_c3_query
+from .its import MODE_HEAT, MODE_OFF, TEMP_RANGES, ITSSensors, ITSStatus
 from .profile import ModelProfile
 from .standard import (
     decode_c3_51byte_sensors,
@@ -330,7 +324,7 @@ class AquapuraAdapter(BaseProtocolAdapter):
     def describe_variant(self, status: ITSStatus | None) -> str:
         return "aquapura"
 
-    def climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
+    def _climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
         if sensors is None:
             return None
         if sensors.th_temp not in (None, 0.0):
@@ -339,7 +333,7 @@ class AquapuraAdapter(BaseProtocolAdapter):
             return sensors.twout_temp
         return sensors.twin_temp
 
-    def climate_temp_bounds(
+    def _climate_temp_bounds(
         self, status: ITSStatus | None, set_mode: int | None
     ) -> tuple[float, float]:
         if status is not None:
@@ -356,7 +350,7 @@ class AquapuraAdapter(BaseProtocolAdapter):
     def climate_view(self, status: ITSStatus | None, ctx: ViewContext) -> ClimateView:
         return legacy_climate_view(
             status,
-            lambda set_mode: self.climate_temp_bounds(status, set_mode),
+            lambda set_mode: self._climate_temp_bounds(status, set_mode),
             status_modes=_AQUAPURA_STATUS_TO_HVAC,
         )
 

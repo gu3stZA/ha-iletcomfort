@@ -35,7 +35,6 @@ from custom_components.iletcomfort.const import (
     REGION_US,
 )
 from custom_components.iletcomfort.coordinator import ILetComfortCoordinator
-from custom_components.iletcomfort.counter_source import UNDECIDED_POLLS_BEFORE_PUSH
 from custom_components.iletcomfort.health import AcquisitionHealthStateMachine
 from custom_components.iletcomfort.protocols import (
     HeatPumpState,
@@ -46,6 +45,7 @@ from custom_components.iletcomfort.protocols.atw import (
     atw_features,
     mask_atw_unit_params_serial,
 )
+from custom_components.iletcomfort.telemetry_merge import UNDECIDED_POLLS_BEFORE_PUSH
 from tests.probe_helpers import bind_optional_probes
 from tests.push_helpers import push_energy, push_status
 from tests.snapshot_helpers import make_state
@@ -416,7 +416,7 @@ async def test_coordinator_poll_keeps_a_push_that_arrives_mid_poll(
                 "custom_components.iletcomfort.coordinator.asyncio.sleep",
                 new=AsyncMock(side_effect=_push_during_gap),
             ),
-            patch.object(coordinator, "schedule_push_sync"),
+            patch.object(coordinator.push_supervisor, "schedule_sync"),
         ):
             state = await coordinator._async_update_data()
 
@@ -610,7 +610,7 @@ async def test_coordinator_readds_the_confirmed_0x10_frame_on_a_skipped_probe(
             patch(
                 "custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()
             ),
-            patch.object(coordinator, "schedule_push_sync"),
+            patch.object(coordinator.push_supervisor, "schedule_sync"),
         ):
             first = await coordinator._async_update_data()
             coordinator.async_set_updated_data(first)
@@ -622,13 +622,13 @@ async def test_coordinator_readds_the_confirmed_0x10_frame_on_a_skipped_probe(
             client.async_query_sensors.return_value = ITSSensors(
                 raw_body=telemetry_0x02, twin_temp=30.0
             )
-            client.query_optional_probe.reset_mock()
+            client.async_query_optional_probe.reset_mock()
             second = await coordinator._async_update_data()
 
     assert first.status.total_kwh == NORDIS_0x10_TOTAL_KWH
     assert all(
         call.args[1].subtype != 0x10
-        for call in client.query_optional_probe.call_args_list
+        for call in client.async_query_optional_probe.call_args_list
     )  # the probe was skipped
     assert second.status.total_kwh == NORDIS_0x10_TOTAL_KWH
     assert second.status.comp_total_run_hours == first.status.comp_total_run_hours
@@ -675,7 +675,7 @@ def _make_coordinator(hass: HomeAssistant, mode: str, uid: str, *, push: bool = 
 async def _refresh(coordinator: ILetComfortCoordinator) -> HeatPumpState:
     with (
         patch("custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()),
-        patch.object(coordinator, "schedule_push_sync"),
+        patch.object(coordinator.push_supervisor, "schedule_sync"),
     ):
         state = await coordinator._async_update_data()
     coordinator.async_set_updated_data(state)
@@ -690,13 +690,13 @@ async def test_an_invalid_first_0x10_reply_disables_the_probe(hass: HomeAssistan
         {0x10: b"\x10\x00", 0x0A: _frame(NORDIS, "0x0a")},  # short 0x10
     )
     await _refresh(coordinator)
-    assert coordinator.capabilities.probe("atw_unit_params").supported is False
+    assert coordinator.probe_runner.probe("atw_unit_params").supported is False
 
-    client.query_optional_probe.reset_mock()
+    client.async_query_optional_probe.reset_mock()
     await _refresh(coordinator)
     assert all(
         call.args[1].subtype != 0x10
-        for call in client.query_optional_probe.call_args_list
+        for call in client.async_query_optional_probe.call_args_list
     )
 
 
@@ -1214,12 +1214,12 @@ async def test_plain_ha_primary_keeps_the_0x10_counters_on_a_skipped_probe(
     client.async_query_sensors = AsyncMock(
         return_value=ITSSensors(raw_body=_REAL_0x02, twin_temp=30.0)
     )
-    client.query_optional_probe.reset_mock()
+    client.async_query_optional_probe.reset_mock()
     second = await _refresh(coordinator)
 
     assert all(
         call.args[1].subtype != 0x10
-        for call in client.query_optional_probe.call_args_list
+        for call in client.async_query_optional_probe.call_args_list
     )  # the probe was skipped
     assert first.status.total_kwh == NORDIS_0x10_TOTAL_KWH
     assert _counters(second) == _counters(first)
@@ -1406,7 +1406,7 @@ def _restart_sessions(
     "push": a rejected 0x10, or ``UNDECIDED_POLLS_BEFORE_PUSH`` polls without
     a confirmed 0x10, the last of them after a live 0x04 frame.
     """
-    from custom_components.iletcomfort.counter_source import Latched
+    from custom_components.iletcomfort.telemetry_merge import Latched
 
     rng = random.Random(seed)
     supports_0x10 = rng.random() < 0.5
@@ -1644,7 +1644,7 @@ def test_a_realistic_broker_never_lowers_a_counter_across_restarts() -> None:
 
 def test_the_restart_sessions_exercise_every_stored_record() -> None:
     """The property test above restores each kind of stored record."""
-    from custom_components.iletcomfort.counter_source import Latched
+    from custom_components.iletcomfort.telemetry_merge import Latched
 
     kinds: set[tuple[str, bool]] = set()
     original = AcquisitionHealthStateMachine.on_counter_source_restored

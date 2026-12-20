@@ -1,5 +1,117 @@
 # Changelog
 
+## [0.69.1](https://github.com/tgenov/ha-iletcomfort/compare/v0.69.0...v0.69.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **atw:** refuse water-target writes while weather curve is active ([#555](https://github.com/tgenov/ha-iletcomfort/issues/555)) ([#559](https://github.com/tgenov/ha-iletcomfort/issues/559)) ([5042d91](https://github.com/tgenov/ha-iletcomfort/commit/5042d9155144d0a557eebcdfae753d674999b4d0))
+
+## [0.69.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.68.0...v0.69.0) (2026-12-19)
+
+
+### Features
+
+* **atw:** map sn8 000H120F to ATW dialect ([#556](https://github.com/tgenov/ha-iletcomfort/issues/556)) ([#557](https://github.com/tgenov/ha-iletcomfort/issues/557)) ([e29220a](https://github.com/tgenov/ha-iletcomfort/commit/e29220aa4fdde95dbb7072013367ac979a95798a))
+
+## [0.68.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.67.0...v0.68.0) (2026-12-18)
+
+
+### Features
+
+* **energy:** fall back to /thermal/analysis/result hourly totals when v3 is empty ([#529](https://github.com/tgenov/ha-iletcomfort/issues/529)) ([#553](https://github.com/tgenov/ha-iletcomfort/issues/553)) ([4e132b4](https://github.com/tgenov/ha-iletcomfort/commit/4e132b4a8dc11dd6eb84fcdc13b9bcb0a1c1daef))
+
+## [0.67.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.66.1...v0.67.0) (2026-12-18)
+
+
+### Features
+
+* **diagnostics:** add T4 outdoor-temperature overlap check to thermal analysis probe ([#529](https://github.com/tgenov/ha-iletcomfort/issues/529)) ([#551](https://github.com/tgenov/ha-iletcomfort/issues/551)) ([b455aa1](https://github.com/tgenov/ha-iletcomfort/commit/b455aa1ec0597c1f3e7a06f3752fb7dfa4f0ab99))
+
+## [0.66.1](https://github.com/tgenov/ha-iletcomfort/compare/v0.66.0...v0.66.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **diagnostics:** floor /thermal/analysis/result timestamps to hour buckets for v3 overlap ([#529](https://github.com/tgenov/ha-iletcomfort/issues/529)) ([#549](https://github.com/tgenov/ha-iletcomfort/issues/549)) ([5006337](https://github.com/tgenov/ha-iletcomfort/commit/500633757d6e6c9bc8d79ba5c8f368c95e5c2d1e))
+
+## [0.66.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.65.0...v0.66.0) (2026-12-18)
+
+
+### Features
+
+* **diagnostics:** add privacy-safe v3 cross-check for /thermal/analysis/result ([#529](https://github.com/tgenov/ha-iletcomfort/issues/529)) ([#547](https://github.com/tgenov/ha-iletcomfort/issues/547)) ([ea91185](https://github.com/tgenov/ha-iletcomfort/commit/ea91185dbcc9dd51a82e3d64c7fa47e52e44ec58))
+
+## [0.65.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.64.0...v0.65.0) (2026-12-17)
+
+
+### Features
+
+* **diagnostics:** probe KJR-86T3 table 700 (error_info) in capture_probe ([#543](https://github.com/tgenov/ha-iletcomfort/issues/543)) ([7a7fd13](https://github.com/tgenov/ha-iletcomfort/commit/7a7fd13503a3b5cb04fa81de00c89afb18e30968))
+
+## [0.64.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.63.0...v0.64.0) (2026-12-17)
+
+
+### Features
+
+* **tools:** add ibuildinghvac.com plugin source and record Weex bundle audit ([#541](https://github.com/tgenov/ha-iletcomfort/issues/541)) ([d91b7c8](https://github.com/tgenov/ha-iletcomfort/commit/d91b7c8ec9b38f7c86a3075a98e624dfd2759f22))
+
+## [0.63.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.62.0...v0.63.0) (2026-12-17)
+
+
+### Features
+
+* **diagnostics:** probe legacy /thermal/analysis/result in energy_schema ([#539](https://github.com/tgenov/ha-iletcomfort/issues/539)) ([43d80fa](https://github.com/tgenov/ha-iletcomfort/commit/43d80fa8ddd310d2ca8a4df5fce0157bd28532f6))
+
+## [0.62.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.61.0...v0.62.0) (2026-12-17)
+
+
+### Features
+
+* **diagnostics:** probe WEEK/MONTH/YEAR periods in energy_schema ([#529](https://github.com/tgenov/ha-iletcomfort/issues/529)) ([#537](https://github.com/tgenov/ha-iletcomfort/issues/537)) ([8ed9105](https://github.com/tgenov/ha-iletcomfort/commit/8ed91050ab77ef629aac977b824f5c838bc1d72b))
+
+## [0.61.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.60.0...v0.61.0) (2026-12-17)
+
+
+### Features
+
+* **energy:** fall back to daily totals when hourly history is empty ([#529](https://github.com/tgenov/ha-iletcomfort/issues/529)) ([#535](https://github.com/tgenov/ha-iletcomfort/issues/535)) ([fb46e30](https://github.com/tgenov/ha-iletcomfort/commit/fb46e300f07b78fbaf94b5957c4c088acc3dd607))
+
+## [0.60.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.59.1...v0.60.0) (2026-12-17)
+
+
+### Features
+
+* **diagnostics:** add energy_schema mode to capture_probe ([#533](https://github.com/tgenov/ha-iletcomfort/issues/533)) ([fdca4e3](https://github.com/tgenov/ha-iletcomfort/commit/fdca4e3273fb1fde6b464a55a0b793c553085862))
+
+## [0.59.1](https://github.com/tgenov/ha-iletcomfort/compare/v0.59.0...v0.59.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **atw:** accept 0x05 mode tag in idle 0x02 schedule slots ([#530](https://github.com/tgenov/ha-iletcomfort/issues/530)) ([#531](https://github.com/tgenov/ha-iletcomfort/issues/531)) ([04eadeb](https://github.com/tgenov/ha-iletcomfort/commit/04eadeb833f857634ca0ba31af61e9757ceee9b9))
+
+## [0.59.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.58.2...v0.59.0) (2026-12-16)
+
+
+### Features
+
+* **kjrh120l:** reflect Zone-1 mode in dual climate view and decode 0x10 energy & EXV ([#131](https://github.com/tgenov/ha-iletcomfort/issues/131)) ([#527](https://github.com/tgenov/ha-iletcomfort/issues/527)) ([98d81af](https://github.com/tgenov/ha-iletcomfort/commit/98d81aff1fd41a99eba17d28a76b696088ba9817))
+
+## [0.58.2](https://github.com/tgenov/ha-iletcomfort/compare/v0.58.1...v0.58.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **atw:** accept 3+ distinct idle slot temperatures in 0x02 schedule templates ([#508](https://github.com/tgenov/ha-iletcomfort/issues/508)) ([#509](https://github.com/tgenov/ha-iletcomfort/issues/509)) ([6d40d0a](https://github.com/tgenov/ha-iletcomfort/commit/6d40d0a9dfca30a35d5b170b1743c4b30860d1db))
+
+## [0.58.1](https://github.com/tgenov/ha-iletcomfort/compare/v0.58.0...v0.58.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* replace white brand icon background with transparent alpha ([#495](https://github.com/tgenov/ha-iletcomfort/issues/495)) ([82c48b0](https://github.com/tgenov/ha-iletcomfort/commit/82c48b0264b453b06b87c837280a33dcc39117d3))
+
 ## [0.58.0](https://github.com/tgenov/ha-iletcomfort/compare/v0.57.0...v0.58.0) (2026-12-09)
 
 

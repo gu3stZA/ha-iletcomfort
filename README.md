@@ -1,6 +1,6 @@
 # iLetComfort Heat Pump Integration for Home Assistant
 
-[![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
+[![hacs_badge](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/integration)
 [![Validate](https://github.com/tgenov/ha-iletcomfort/actions/workflows/validate.yml/badge.svg)](https://github.com/tgenov/ha-iletcomfort/actions/workflows/validate.yml)
 [![Tests](https://github.com/tgenov/ha-iletcomfort/actions/workflows/tests.yml/badge.svg)](https://github.com/tgenov/ha-iletcomfort/actions/workflows/tests.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/tgenov/ha-iletcomfort)](https://github.com/tgenov/ha-iletcomfort/releases)
@@ -20,7 +20,7 @@ The integration selects the right protocol dialect automatically from your unit'
 
 | `sn8` | Controller / family | Read | Control | Details |
 |---|---|---|---|---|
-| `171H120F` | KJRH-120F (ATW — Rotenso, Hyundai, Galmet, Kanion, Kaisai, Airwell, Nordis, Kosner, Inventor, Italtherm) | Full telemetry + optional MQTT push | Opt-in C3 control (Zone 1/2, DHW, Fast DHW, curves, Silent, ECO) | [KJRH-120F guide](docs/MODELS.md#171h120f-kjrh-120f-air-to-water-units) |
+| `171H120F`, `000H120F` | KJRH-120F (ATW — Rotenso, Hyundai, Galmet, Kanion, Kaisai, Airwell, Nordis, Kosner, Inventor, Italtherm) | Full telemetry + optional MQTT push | Opt-in C3 control (Zone 1/2, DHW, Fast DHW, curves, Silent, ECO) | [KJRH-120F guide](docs/MODELS.md#171h120f-kjrh-120f-air-to-water-units) |
 | `17100003` | KJRH-120L (Solius, Keramys) | Status & sensors | Zone 1, DHW, Mode, Weather Curve, Fast DHW, TBH, Silent | [KJRH-120L guide](docs/MODELS.md#17100003-kjrh-120l-controller) |
 | `17100007` | KJRH-120L2 (Kaisai KHC-12RY3-B) | Page telemetry (`0x2010`/`0x2F10`/`0x2F12`) | Zone 1 power & target temperature | [KJRH-120L2 guide](docs/MODELS.md#17100007-kjrh-120l2-controller) |
 | `17186T3A` | KJR-86T3 (Aquapura DHW variant) | Table telemetry (`500`/`900`/`1000`) | DHW setpoint & Silent Mode | [KJR-86T3 guide](docs/MODELS.md#17186t3a-kjr-86t3-dhw-controller) |
@@ -32,8 +32,8 @@ The integration selects the right protocol dialect automatically from your unit'
 
 [![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=tgenov&repository=ha-iletcomfort&category=integration)
 
-1. Click the button above, or open Home Assistant and go to **HACS** > **Integrations** > three-dot menu > **Custom repositories** and add `https://github.com/tgenov/ha-iletcomfort` with category **Integration**.
-2. Search for "iLetComfort Heat Pump" in HACS and install it.
+1. Click the button above, or open Home Assistant and go to **HACS** and search for **"iLetComfort Heat Pump"**.
+2. Click **Download** to install the integration.
 3. Restart Home Assistant.
 
 ### Manual

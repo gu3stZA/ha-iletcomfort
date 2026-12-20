@@ -35,7 +35,10 @@ from custom_components.iletcomfort.protocols.atw import (
     decode_atw_status,
 )
 from custom_components.iletcomfort.protocols.profile import ATW_SN8, ModelProfile
-from custom_components.iletcomfort.select import ILetComfortMuteSelect
+from custom_components.iletcomfort.select import (
+    MUTE_SELECT_DESCRIPTION,
+    ILetComfortSelect,
+)
 from tests.probe_helpers import bind_optional_probes
 from tests.snapshot_helpers import make_state
 
@@ -120,7 +123,7 @@ def test_0x05_short_payload_length_discriminator_decodes_eco_fallback() -> None:
     assert apply_atw_eco(full_silent, status) is status
 
 
-def test_client_query_atw_silent_and_eco() -> None:
+async def test_client_query_atw_silent_and_eco() -> None:
     client = ILetComfortClient(api_base="https://eu.dollin.net")
     probes_by_subtype = {p.subtype: p for p in ATW_PROBE_CATALOGUE}
     silent_probe = probes_by_subtype[0x05]
@@ -129,27 +132,31 @@ def test_client_query_atw_silent_and_eco() -> None:
     eco_body = _bytes("07,03,10,00,16,1e,07")
 
     with patch.object(
-        client, "send_hex_command", return_value=_c3_frame(silent_body)
+        client, "async_send_hex_command", new_callable=AsyncMock, return_value=_c3_frame(silent_body)
     ) as mock_send:
-        assert client.query_optional_probe("APPL1", silent_probe) == silent_body
+        assert await client.async_query_optional_probe("APPL1", silent_probe) == silent_body
     mock_send.assert_called_once_with("APPL1", build_c3_query(0x05))
 
     with patch.object(
-        client, "send_hex_command", return_value=_c3_frame(eco_body)
+        client, "async_send_hex_command", new_callable=AsyncMock, return_value=_c3_frame(eco_body)
     ) as mock_send:
-        assert client.query_optional_probe("APPL1", eco_probe) == eco_body
+        assert await client.async_query_optional_probe("APPL1", eco_probe) == eco_body
     mock_send.assert_called_once_with("APPL1", build_c3_query(0x07))
 
     # Shared-0x05 ECO fallback reply accepted by the ECO probe.
     shared_eco = _bytes("05,01,00,00,00,00")
-    with patch.object(client, "send_hex_command", return_value=_c3_frame(shared_eco)):
-        assert client.query_optional_probe("APPL1", eco_probe) == shared_eco
+    with patch.object(
+        client, "async_send_hex_command", new_callable=AsyncMock, return_value=_c3_frame(shared_eco)
+    ):
+        assert await client.async_query_optional_probe("APPL1", eco_probe) == shared_eco
 
     with (
-        patch.object(client, "send_hex_command", return_value=_c3_frame(b"\x05")),
+        patch.object(
+            client, "async_send_hex_command", new_callable=AsyncMock, return_value=_c3_frame(b"\x05")
+        ),
         pytest.raises(ApiError, match="0x05"),
     ):
-        client.query_optional_probe("APPL1", silent_probe)
+        await client.async_query_optional_probe("APPL1", silent_probe)
 
 
 def _atw_coordinator(hass: HomeAssistant) -> tuple[ILetComfortCoordinator, MagicMock]:
@@ -196,12 +203,12 @@ async def test_coordinator_probes_silent_and_eco_and_wires_entities_and_diagnost
         data = await coord._poll()
     coord.async_set_updated_data(data)
 
-    assert coord.capabilities.probe("atw_silent").supported is True
-    assert coord.capabilities.probe("atw_eco").supported is True
+    assert coord.probe_runner.probe("atw_silent").supported is True
+    assert coord.probe_runner.probe("atw_eco").supported is True
     assert atw_features(data.status).silent_level == 2
     assert atw_features(data.status).eco_mode is True
 
-    mute = ILetComfortMuteSelect(coord)
+    mute = ILetComfortSelect(coord, MUTE_SELECT_DESCRIPTION)
     assert mute.current_option == "Level 2"
 
     # Switching to Silent OFF with bit 3 still set reports Off, not Level 2.
@@ -230,7 +237,7 @@ def test_select_falls_back_to_c3_basic_silent_flag_when_0x05_not_probed(
     body = bytearray(AIRWELL_0X01)
     body[3] = 0x92  # bit 1 silent active on 0x01
     coord.data = make_state(decode_atw_status(bytes(body)), ITSSensors(), sn8=coord.sn8)
-    assert ILetComfortMuteSelect(coord).current_option == "Level 1"
+    assert ILetComfortSelect(coord, MUTE_SELECT_DESCRIPTION).current_option == "Level 1"
     # Pre-probe climate attributes fall back to basic.eco_mode and omit silent_level.
     attrs = ILetComfortClimate(coord).extra_state_attributes
     assert attrs["eco_mode"] is False
@@ -249,7 +256,7 @@ def test_select_and_climate_keep_non_atw_behavior(hass: HomeAssistant) -> None:
     coord, _ = _atw_coordinator(hass)
     coord.appliance_meta = None
     coord.data = make_state(ITSStatus(mode=1), ITSSensors(ctrl_flag=1, mute_level=1, twin_temp=22.0), sn8=coord.sn8)
-    assert ILetComfortMuteSelect(coord).current_option == "Level 2"
+    assert ILetComfortSelect(coord, MUTE_SELECT_DESCRIPTION).current_option == "Level 2"
     attrs = ILetComfortClimate(coord).extra_state_attributes
     assert "eco_mode" not in attrs
     assert "silent_level" not in attrs

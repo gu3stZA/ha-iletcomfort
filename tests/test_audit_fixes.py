@@ -179,6 +179,6 @@ async def test_push_status_keeps_the_status_stream_fresh(hass: HomeAssistant):
     coord, _client = _cloud_coordinator(hass)
     coord.data = make_state(ITSStatus(mode=1), ITSSensors(), sn8=coord.sn8)
     coord._status_ok_at = time.monotonic() - STALE_AFTER_SECONDS - 1
-    coord._on_push_status(ITSStatus(mode=1))
+    coord.push_supervisor.handle_status(ITSStatus(mode=1))
     assert "status" not in coord.stale_streams()
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()

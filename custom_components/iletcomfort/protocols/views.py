@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, replace
 from typing import Any
 
-from ..api import MODE_COOL, MODE_HEAT, MODE_OFF, MODE_WATERPUMP, ITSStatus
+from .its import MODE_COOL, MODE_HEAT, MODE_OFF, MODE_WATERPUMP, ITSStatus
 
 
 @dataclass(frozen=True)
@@ -115,6 +115,9 @@ class EntityCapabilities:
     # (``ViewContext.push_live``).
     ibh_running: EntitySupport = ALWAYS_AVAILABLE
     profile_settled: bool = True
+    # Fallback DHW target range when the status frame does not carry live
+    # bounds (projected by dialects with a fixed DHW fallback envelope).
+    dhw_default_target_range: tuple[float, float] | None = None
 
     def widen_possible(self, other: EntityCapabilities) -> EntityCapabilities:
         """Return a copy that is also ``possible`` wherever ``other`` is."""
@@ -145,6 +148,7 @@ LEGACY_BOOST_MUTE = EntitySupport(exists=True, possible=True, available=True, wr
 HVAC_OFF = "off"
 HVAC_HEAT = "heat"
 HVAC_COOL = "cool"
+HVAC_AUTO = "auto"
 HVAC_FAN_ONLY = "fan_only"
 LEGACY_HVAC_MODES = (HVAC_OFF, HVAC_HEAT, HVAC_COOL, HVAC_FAN_ONLY)
 HEAT_OFF_MODES = (HVAC_OFF, HVAC_HEAT)

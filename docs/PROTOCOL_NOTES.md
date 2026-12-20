@@ -235,7 +235,7 @@ diagnostics file exists. Never log the serial itself.
   (`decode_status`/`decode_sensors`, `build_snapshot` → `apply_overlays`), writes (`plan_write`),
   entity projections (`entity_capabilities`, `climate_view`), which optional subtypes to query
   (`optional_probes` → `OptionalProbe` specs that name their client `fetcher`, their
-  `capability` (the key of the session `ProbeState` in `DeviceCapabilities`, a map filled from
+  `capability` (the key of the session `ProbeState` in `OptionalProbeRunner`, a map filled from
   `protocols.all_probe_specs()`, #360) and their `diagnostics_key` (the key in the diagnostics
   `probes` block, a contract: every dialect shows the same keys); `probe_catalogue` lists every
   probe for the probe outcomes;
@@ -263,7 +263,12 @@ Key decode constants (`api.py`): base offset `d=1` (body[0] is the subtype byte)
 `_temp_offset(raw) = raw - TEMP_OFFSET` with `TEMP_OFFSET=35`, returning `None` for
 `SENSOR_DISCONNECTED=204`; `STATUS_MIN_BODY_LEN=6`.
 
-### ATW profile (`sn8 171H120F`, Italtherm air-to-water, #22) — hardware-validated
+### ATW profile (`sn8 171H120F` / `000H120F`, Italtherm #22, Kaisai #556) — hardware-validated
+`000H120F` (Kaisai ATW, #556, `modelNumber=41239`) uses the identical 25-byte `C3BasicStatus` `0x01`
+layout (`body[1]` flags, `body[2]=0x17`, `body[6]` Zone-1 water target, `body[8]` DHW setpoint,
+`body[22]` DHW tank temp, `body[23]=0x00` error code, `body[24]=0x80` TBH control flag) and 38-byte
+active-schedule `0x02` placeholder (`02,03,05,2d,…`), so `protocols/profile.py` maps both `171H120F`
+and `000H120F` to `ModelProfile.ATW`.
 Status `raw_body` (0-indexed; STANDARD misreads this 25-byte frame):
 - `byte[8]`  = DHW setpoint, **direct °C** (`ATW_DHW_SETPOINT_INDEX`).
 - `byte[9]`  = Zone-1 setpoint **×2** (0.5° resolution) → divide by 2.
@@ -1015,5 +1020,86 @@ iOS v1.7.3 (`com.btri.OEMPlus`):
     - Request body: `{"deviceinfo": {...}, "msg": {"data": "<hex string>"}}`.
     - Response (`HexToJSONDecodeModel`): `{"code": 0, "data": {"status": {...}}}`.
 
+---
+
+### `ibuildinghvac.com` plugin download & legacy `171H120F` power-display endpoint (#529, 2026-12-17)
+
+Traced from `OEMPlusDataKit.framework` (`UserDeviceResponseModel.downLoadResponse.urlPath`,
+`PluginManager.swift`) and confirmed live by running `iLetComfort` iOS v1.7.3 in Demo Mode:
+
+- **Why Dollin `/v1/product/upgrade/plugin/get/latest` returns `2200004` for `171H120F`:**
+  `iLetComfort` v1.7.3 does not use `/v1/product/upgrade/plugin/get/latest`. Device model metadata
+  comes from `POST https://eu.ibuildinghvac.com/api/apps-oem/v1/plugInfo/getModel?brand=iLetComfort`
+  (Dollin v1 app-key headers, no `accessToken` required), and Weex plugin zip archives are served
+  directly from `ibuildinghvac.com` with **no authentication**:
+  ```text
+  GET https://eu.ibuildinghvac.com/pluginInfo/download?appVersion=1.0.0&appClientType=ios&deviceType=0xC3&deviceSn8=171H120F
+  ```
+  (Demo bundles use `/pluginInfo/download/demo?...&deviceSn8=DEMO_<sn8>`.)
+- **Two distinct Energy UIs inside the `171H120F` Weex bundle (`T0xC3/`):**
+  1. `MthermalEnergy.js` (`v3` — 7 tabs `TOTAL/INSTANT/HOUR/DAY/WEEK/MONTH/YEAR`): calls
+     `/api/apps-oem/v3/energy/getHourInfoList` and `/api/apps-oem/v3/energy/getAllInfoList`
+     (`DAY`/`WEEK`/`MONTH`/`YEAR`), matching `energy_cloud.py` byte-for-byte.
+  2. `oldProject/pages/power-display.js` (4 tabs `Day/Week/Month/Year`, stacked
+     `TBH/IBH/Cool/Heat/DHW/Standby` bars + 3 overlaid temperature curves, opened from
+     `MthermalMorePage.js` → `power_display` when `IS_SHOW_VERSION1_ELECTRIC && !isNewProtocol`):
+     calls a separate legacy endpoint directly with plain `Content-Type: application/json` (no
+     Dollin `accessToken` or v1 signature in JS):
+     - **URL:** `POST https://hbtapp-prod.midea.com/thermal/analysis/result`
+     - **Body:** `{"sn": "<32-char SN>", "reportTimeType": "DAY|WEEK|MONTH|YEAR", "startTime": "<UTC YYYY-MM-DD HH:mm:ss>", "endTime": "<UTC YYYY-MM-DD HH:mm:ss>", "deviceNumber": 0}`
+     - **Response fields:** `totalPowerReport.powerReportList[]` (`periodOfTime`,
+       `theHeatingPower`, `theHotWaterPower`, `theRefrigerationPower`, `theNoPatternPower`),
+       `totalAuxiliaryRunningReport.auxiliaryRunningTimeReportList[]` (`tbhElectricity`,
+       `ibhElectricity`, `ibh2Electricity`), and `temperatureReportList[]`.
+     - **Status (#529):** Added as a read-only, shape-only diagnostic probe under
+       `iletcomfort.capture_probe` (`mode: energy_schema` → `thermal_analysis`) to confirm whether
+       this endpoint still carries post-Dec-8 daily/weekly data for affected `171H120F` units before
+       deciding on any recorder fallback.
 
 
+---
+
+### Multi-`sn8` Weex bundle audit (`171H120F`, `17100003`, `17100007`, `17186T3A`, 2026-12-18)
+
+Extracted from the four production bundles downloaded via `eu.ibuildinghvac.com/pluginInfo/download`:
+
+- **`171H120F` V1 vs V2 (`isNewProtocol`, #150 / #475 / #476 / #451):**
+  - `weex.js` computes `isNewProtocol = (protocol_newfunction_en === "on")` and
+    `getWireControlVersion = (isNewProtocol && isSysEnergyAnaEN) ? "V2" : "V1"`.
+  - The official app **only** queries `unit_para` (`0x10`) and `install` (`0x08`) when
+    `isNewProtocol` is true. On V1 wired controllers (`!isNewProtocol`), the app never sends
+    `0x10` (explaining why Dollin returns `code=1214` on V1 units) and hides room, water
+    (Zone 1/2), and outdoor temperatures on the home screen (only DHW tank temperature from
+    `0x01` is displayed). Note: do **not** use `body[24]` bits as an `isNewProtocol` gate —
+    as documented above (EcoSpar #141), a 27-byte `0x01` unit can answer `0x10` even with
+    `body[24] = 0x00`.
+  - `hmi_para` (`0x0A`) is queried unconditionally by the app regardless of `isNewProtocol`,
+    **however** a live `mode: subtypes` probe on a V1 `171H120F` unit (Sinclair MSH-100IB-3/9,
+    #150, 2026-12-17) confirmed that **`0x0A` also returns `code=1214`** alongside `0x10`
+    (while `0x01` 25B, `0x02` 38B schedule, `0x05` 10B Silent, and `0x07` 6B ECO answered
+    normally — matching Rotenso #143 above). Keeping `0x0A` gated behind `0x10` therefore
+    has not missed extra telemetry on the V1 units observed so far.
+- **`171H120F` Disinfect & TBH candidates (#190):**
+  - `oldProject/weex.js` (`basicControlParamSet`) encodes `0x01` SET byte 7 as
+    `(fastDHWState << 3) | (disinfectState << 2) | (zone2Curvestate << 1) | zone1Curvestate`
+    (bit 2 = `0x04` Disinfect, bit 3 = `0x08` Fast DHW), and `parseQueryMessage` decodes `0x01`
+    status `i[23]` bit 7 (`body[24] & 0x80`) as `TBHCtrlOn`.
+  - V2 `weex.js` controls **Turn on TBH** via `control_type=1` (`forcetbh_state: "on"|"off"`,
+    gated on `boostertbh_en`) and **Disinfect** via `control_type=9` (`disinfect_function_state`,
+    `disinfect_starthour`, `disinfect_startmin`, `disinfect_setweekday`, gated on `disinfectEnable`).
+  - Both remain vendor candidates until confirmed on live Dollin hardware (P4).
+- **`17186T3A` (`KJR-86T3`) `u16_table` catalogue & fault codes (#330):**
+  - `weex.js` declares `query_type` (`u16_table`): `product_info: 0`, `base: 100`,
+    `installation: 200`, `system: 400`, `user_setting: 500`, `schedule: 600`,
+    `schedule_weekly: 610`, `error_info: 700`, `energy_analysis: 800`, `energy_analysis1: 810`,
+    `change: 900`, `check_info: 1000`.
+  - Fault codes live in **`u16_table=700` (`error_info`)** (`u8_error_num`, `u16_error_unit_1..12`,
+    `a12_error_code_1..12` 12-byte ASCII fault code, `u32_error_timestamp_1..12`), not in table 100
+    (vendor-bundle candidate; byte offsets inside table 700 remain unverified until a live Dollin
+    fault capture confirms them, P4).
+- **`17100003` (`KJRH-120L`) vs `17100007` (`KJRH-120L2`) (#131 / #272 / #330):**
+  - `17100003` v1.0.135 and `17100007` v1.0.134 `weex.js` are byte-for-byte identical except for
+    `isQuintuple` (`false` vs `true`), `smartProductId` (`10006384` vs `10004830`), and version
+    strings.
+  - Both map fault codes via `error_code` / `error_code_str` / `error_new_code` using the exact
+    same numeric table as `171H120F` (100% of non-reserved codes are already in `error_codes.py`).

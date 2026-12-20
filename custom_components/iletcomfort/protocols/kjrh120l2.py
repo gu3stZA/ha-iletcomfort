@@ -43,9 +43,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ..api import MODE_COOL, DialectStatus, ITSSensors, ITSStatus
-from ..c3_frame import build_c3_frame
-from ..cloud import ApiError
 from ..commands import (
     HeatPumpCommand,
     SetHvacModeCommand,
@@ -54,13 +51,16 @@ from ..commands import (
     SetZonePowerCommand,
     SetZoneTargetCommand,
 )
-from .adapter import BaseProtocolAdapter
+from ..dollin_protocol import ApiError
+from .base import BaseProtocolAdapter
 from .codecs import (
+    build_c3_frame,
     build_page_query,
     page_reply_matches,
     parse_addressed_reply,
     verify_addressed_write,
 )
+from .its import MODE_COOL, DialectStatus, ITSSensors, ITSStatus
 from .probes import OverlayContext
 from .profile import ModelProfile
 from .read import ReadPlan
@@ -594,8 +594,8 @@ class Kjrh120l2Adapter(BaseProtocolAdapter):
     # The controller does not use the 0x01 layout, so a pushed 0x01 frame
     # cannot be decoded; the polled page state stays.
     accepts_status_push = False
-    # Each poll reads page 0x2F10 (EXV, flow, DC bus) and 0x2F12 (thermal energy).
-    polls_extended_telemetry = True
+    baseline_diagnostic_keys: tuple[str, ...] = ("kjrh120l2",)
+    baseline_diagnostic_order: int = 30
 
     def plan_status_read(self) -> ReadPlan[ITSStatus]:
         return ReadPlan(
@@ -644,15 +644,13 @@ class Kjrh120l2Adapter(BaseProtocolAdapter):
     ) -> tuple[ITSStatus, ITSSensors | None]:
         return apply_kjrh120l2_telemetry(status, sensors), sensors
 
-    def climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
+    def has_extended_telemetry(self, raw_frames: Mapping[int, bytes]) -> bool:
+        return True
+
+    def _climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
         if sensors is None:
             return None
         return sensors.twout_temp if sensors.twout_temp is not None else sensors.twin_temp
-
-    def climate_temp_bounds(
-        self, status: ITSStatus | None, set_mode: int | None
-    ) -> tuple[float, float]:
-        return kjrh120l2_temp_bounds(status, set_mode)
 
     def entity_capabilities(
         self, status: ITSStatus | None, ctx: ViewContext

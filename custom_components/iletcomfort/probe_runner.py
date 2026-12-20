@@ -5,12 +5,12 @@ which probes exist (``probe_catalogue``) and which confirmed subtypes a poll
 may reuse without asking again (``reusable_subtypes``). This runner owns the
 rest, so the coordinator never names a dialect subtype:
 
-- the session probe state (one ``ProbeState`` per probe, in
-  ``DeviceCapabilities``, keyed by ``OptionalProbe.capability``): a first
-  ``ApiError`` or invalid reply disables the probe for the session
-  (AGENTS.md §4), a later error is transient. An error marked
-  ``transient`` (a LAN link failure) disables an undecided probe only after
-  ``TRANSIENT_PROBE_LIMIT`` failures in a row, so one glitch does not;
+- the session probe state (one ``ProbeState`` per probe, keyed by
+  ``OptionalProbe.capability``): a first ``ApiError`` or invalid reply
+  disables the probe for the session (AGENTS.md §4), a later error is
+  transient. An error marked ``transient`` (a LAN link failure) disables an
+  undecided probe only after ``TRANSIENT_PROBE_LIMIT`` failures in a row, so
+  one glitch does not;
 - the last valid reply per subtype, reused on a transient error and for a
   reusable subtype that this poll did not ask for;
 - the subtypes asked for in the current poll, for the probe outcomes.
@@ -23,12 +23,11 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from .api import ApiError, AuthError, ITSStatus
-from .capabilities import DeviceCapabilities, ProbeState
 from .protocols import OptionalProbe, ProbeOutcome, ProtocolAdapter
 
 _LOGGER = logging.getLogger(__name__)
@@ -39,6 +38,39 @@ _LOGGER = logging.getLogger(__name__)
 TRANSIENT_PROBE_LIMIT = 3
 
 
+@dataclass
+class ProbeState:
+    """Session-scoped state of an optional C3 subtype probe.
+
+    ``supported`` is ``None`` until probed, ``True`` once a valid response is
+    received, and ``False`` after the first ``ApiError`` (e.g. ``code=1214``),
+    preventing repeated cloud rejections on unsupported firmwares.
+    """
+
+    supported: bool | None = None
+    error: str | None = None
+
+    @property
+    def should_probe(self) -> bool:
+        """Return True unless this probe has already been disabled."""
+        return self.supported is not False
+
+    def mark_supported(self) -> None:
+        self.supported = True
+        self.error = None
+
+    def mark_unsupported(self, error: str) -> None:
+        self.supported = False
+        self.error = error
+
+    def reset(self) -> None:
+        self.supported = None
+        self.error = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"supported": self.supported, "error": self.error}
+
+
 @dataclass(frozen=True)
 class ProbeRound:
     """The result of the optional probes in one poll (#348).
@@ -46,7 +78,7 @@ class ProbeRound:
     - ``raw_frames``: the poll's frames with every optional reply added (a
       fresh reply, the transient fallback, or a reused frame).
     - ``outcomes``: the session outcome of each probe in the dialect's
-      ``probe_catalogue`` (``counter_source_candidate`` input).
+      ``probe_catalogue`` (``counter_source_decision`` input).
     - ``reused``: the subtypes taken from an earlier poll without asking
       again (``OverlayContext.reused_subtypes``).
     """
@@ -61,11 +93,19 @@ class OptionalProbeRunner:
 
     def __init__(
         self,
-        capabilities: DeviceCapabilities,
+        specs: Iterable[OptionalProbe] | None = None,
         *,
         max_age: float | None = None,
     ) -> None:
-        self._capabilities = capabilities
+        if specs is None:
+            from .protocols import all_probe_specs
+
+            specs = all_probe_specs()
+        self._probes: dict[str, ProbeState] = {}
+        self._diagnostics_keys: dict[str, str] = {}
+        for spec in specs:
+            self._probes[spec.capability] = ProbeState()
+            self._diagnostics_keys[spec.capability] = spec.diagnostics_key
         # A retained reply older than ``max_age`` seconds is no longer reused:
         # its values go unknown until the subtype answers again. None keeps
         # retained replies indefinitely.
@@ -82,17 +122,29 @@ class OptionalProbeRunner:
         # Transient failures in a row of each still undecided subtype.
         self._transient_failures: dict[int, int] = {}
 
+    def probe(self, capability: str) -> ProbeState:
+        """Return the session ``ProbeState`` for ``capability`` (KeyError if unknown)."""
+        return self._probes[capability]
+
+    def probes_as_dict(self) -> dict[str, dict[str, Any]]:
+        """Return JSON-serializable probe diagnostics, keyed by ``diagnostics_key``."""
+        return {
+            self._diagnostics_keys[capability]: probe.as_dict()
+            for capability, probe in self._probes.items()
+        }
+
     def reset(self) -> None:
         """Forget every probe decision and reply (the dialect changed)."""
         self.last_frames.clear()
         self.last_ok_at.clear()
         self._requested.clear()
         self._transient_failures.clear()
-        self._capabilities.reset_probes()
+        for probe in self._probes.values():
+            probe.reset()
 
     def probe_state(self, spec: OptionalProbe) -> ProbeState:
         """Return the session ``ProbeState`` that ``spec`` names."""
-        return self._capabilities.probe(spec.capability)
+        return self._probes[spec.capability]
 
     async def async_run(
         self,

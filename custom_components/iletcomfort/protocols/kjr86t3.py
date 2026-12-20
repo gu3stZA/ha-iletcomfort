@@ -4,7 +4,8 @@ This wired controller ignores every standard C3 query: the cloud echoes the
 command back (the 1-byte ``aa,0b,c3,...,01,2e`` stub of #126). It answers
 "table" queries instead: message type 0x03 with a 16-byte body
 ``01 <table u16 BE>`` zero-padded. The official app reads tables
-0/100/400/500/600/610/900/1000 through ``luaQuery({"u16_table": N})``.
+0/100/200/400/500/600/610/700/800/810/900/1000 through ``luaQuery({"u16_table": N})``
+(where table 700 is ``error_info`` and 800/810 are ``energy_analysis``).
 
 Reply body (frame[10:-1]): ``[0]=00``, ``[1..2]`` table, ``[5]`` series
 (0x83), ``[11]`` period, then the table data. u16 values are big-endian and
@@ -32,13 +33,8 @@ stays app-only.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
-from ..api import ITSSensors, ITSStatus
-from ..c3_frame import (
-    DEVICE_TYPE_C3,
-    build_c3_frame,
-)
 from ..commands import (
     HeatPumpCommand,
     SetBoostCommand,
@@ -48,9 +44,14 @@ from ..commands import (
     SetSilentModeCommand,
     SetTargetTemperatureCommand,
 )
-from .adapter import BaseProtocolAdapter
-from .base import DialectStateView
-from .codecs import parse_addressed_reply, verify_addressed_write
+from .base import BaseProtocolAdapter, DialectStateView
+from .codecs import (
+    DEVICE_TYPE_C3,
+    build_c3_frame,
+    parse_addressed_reply,
+    verify_addressed_write,
+)
+from .its import ITSSensors, ITSStatus
 from .profile import ModelProfile
 from .read import ReadPlan
 from .views import (
@@ -65,6 +66,7 @@ from .write import WriteContext, WritePlan, WriteRefused
 
 KJR86T3_TABLE_LIMITS = 100
 KJR86T3_TABLE_SETTINGS = 500
+KJR86T3_TABLE_ERROR_INFO = 700
 KJR86T3_TABLE_ICONS = 900
 KJR86T3_TABLE_PARAMS = 1000
 KJR86T3_QUERY_BODY_LEN = 16
@@ -378,6 +380,16 @@ def plan_kjr86t3_write(command: HeatPumpCommand, ctx: WriteContext) -> WritePlan
     raise WriteRefused(KJR86T3_UNSUPPORTED_WRITE)
 
 
+def _classify_kjr86t3_table_reply(body: bytes, table: int) -> str:
+    """Classify a KJR-86T3 table-probe reply body as answered, echo, or other."""
+    if len(body) >= 3 and int.from_bytes(body[1:3], "big") == table:
+        if body[0] == 0x00:
+            return "answered"
+        if body[0] == 0x01:
+            return "echo"
+    return "other"
+
+
 class Kjr86t3Adapter(BaseProtocolAdapter):
     """Dialect adapter for the KJR-86T3 table-based controller (#126)."""
 
@@ -428,15 +440,13 @@ class Kjr86t3Adapter(BaseProtocolAdapter):
     def describe_variant(self, status: ITSStatus | None) -> str:
         return "kjr86t3"
 
-    def climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
+    def redact_frame(self, frame: bytes) -> bytes:
+        return redact_kjr86t3_frame(frame)
+
+    def _climate_current_temperature(self, sensors: ITSSensors | None) -> float | None:
         return sensors.th_temp if sensors is not None else None
 
-    def climate_temp_bounds(
-        self, status: ITSStatus | None, set_mode: int | None
-    ) -> tuple[float, float]:
-        return float(KJR86T3_TEMP_MIN), float(KJR86T3_TEMP_MAX)
-
-    def dhw_target_temp(self, status: ITSStatus) -> float | None:
+    def _dhw_target_temp(self, status: ITSStatus) -> float | None:
         return status.t5s_def
 
     def entity_capabilities(
@@ -457,6 +467,20 @@ class Kjr86t3Adapter(BaseProtocolAdapter):
 
     def climate_view(self, status: ITSStatus | None, ctx: ViewContext) -> ClimateView:
         return kjr86t3_climate_view(status)
+
+    def diagnostic_table_probes(
+        self,
+    ) -> tuple[tuple[str, str, Callable[[bytes], str]], ...]:
+        # Table 700 (error_info) carries fault codes in the 17186T3A Weex bundle (#330).
+        return (
+            (
+                f"table_{KJR86T3_TABLE_ERROR_INFO}",
+                build_kjr86t3_table_query(KJR86T3_TABLE_ERROR_INFO),
+                lambda body: _classify_kjr86t3_table_reply(
+                    body, KJR86T3_TABLE_ERROR_INFO
+                ),
+            ),
+        )
 
     def plan_write(self, command: HeatPumpCommand, ctx: WriteContext) -> WritePlan:
         return plan_kjr86t3_write(command, ctx)

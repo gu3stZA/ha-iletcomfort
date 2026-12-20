@@ -958,7 +958,7 @@ async def test_coordinator_push_energy_records_push_and_overlays_atw(
 
     assert coord._last_push_status_at is not None
     # ATW has no periodic status cadence, so no heartbeat watchdog is armed (#129).
-    assert coord._push_status_watchdog is None
+    assert not coord.push_supervisor.watchdog_pending
     assert coord.data.status.total_kwh == 14126
     assert coord.data.status.total_thermal_kwh == 32181
     assert coord.data.sensors.t4_temp == 0.0
@@ -993,7 +993,7 @@ async def test_coordinator_push_energy_records_push_and_overlays_atw(
     assert coord.data.status.total_thermal_kwh == 32181
     assert coord.data.sensors.t4_temp == -5.0
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1152,9 +1152,9 @@ async def test_atw_status_push_keeps_subtype_overlays_issue225(hass):
     # Live 0x10 sensor fields from the setup poll go unknown on push (#372).
     for field in _OVERLAY_SENSOR_FIELDS:
         assert getattr(after.sensors, field) is None, field
-    assert after.has_atw_0x10 is True
+    assert after.has_extended_telemetry is True
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1181,11 +1181,11 @@ async def test_atw_status_push_does_not_freeze_instant_0x10_values_issue225(hass
     assert coord.data.compressor_frequency is None
     # The 0x10 frame is still retained, but the EXV sensor goes unknown
     # rather than reporting the not-decoded 0 (#111).
-    assert coord.data.has_atw_0x10 is True
+    assert coord.data.has_extended_telemetry is True
     assert coord.data.exv_opening is None
     assert coord.data.high_pressure is None
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1212,7 +1212,7 @@ async def test_atw_status_push_updates_status_fields_and_keeps_overlays_issue225
     assert atw_features(after).silent_level == atw_features(before).silent_level
     assert atw_features(after).eco_mode == atw_features(before).eco_mode
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1238,7 +1238,7 @@ async def test_atw_status_push_silent_off_overrides_retained_0x05_issue225(hass)
     assert atw_features(coord.data.status).silent_mode is True
     assert atw_features(coord.data.status).silent_level == 1
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1260,7 +1260,7 @@ async def test_atw_status_push_silent_off_keeps_super_selected_issue225(hass):
     assert atw_features(status).silent_level == 0
     assert atw_features(status).silent_super_selected is True
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1269,7 +1269,10 @@ async def test_atw_status_push_silent_on_with_stale_off_0x05_falls_back_issue225
 ):
     """Silent on in 0x01 but off in the retained 0x05: level is unknown (None)."""
     from custom_components.iletcomfort.protocols.atw import decode_atw_status
-    from custom_components.iletcomfort.select import ILetComfortMuteSelect
+    from custom_components.iletcomfort.select import (
+        MUTE_SELECT_DESCRIPTION,
+        ILetComfortSelect,
+    )
 
     silent_off = bytearray(
         _corpus_frame("atw_airwell_split_silent_eco_issue139", "0x05")
@@ -1288,11 +1291,12 @@ async def test_atw_status_push_silent_on_with_stale_off_0x05_falls_back_issue225
     assert atw_features(status).silent_level is None
     assert atw_features(status).silent_super_selected is None
 
-    select = ILetComfortMuteSelect.__new__(ILetComfortMuteSelect)
+    select = ILetComfortSelect.__new__(ILetComfortSelect)
     select.coordinator = coord
+    select.entity_description = MUTE_SELECT_DESCRIPTION
     assert select.current_option == "Level 1"
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1332,7 +1336,7 @@ async def test_atw_energy_push_keeps_subtype_overlays_issue225(hass):
     assert after.comp_total_run_hours == before.comp_total_run_hours
     assert atw_features(after).eco_mode == atw_features(before).eco_mode
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1371,7 +1375,7 @@ async def test_atw_energy_push_keeps_literal_0x04_in_raw_frames_issue225(hass):
     assert protocol["raw_frames"]["0x04"] == bytes(sentinel).hex(",")
     assert protocol["atw_energy_notify_merged"] == bytes(energy_body).hex(",")
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1390,7 +1394,7 @@ async def test_atw_status_push_th_temp_follows_pushed_tank_temp_issue225(hass):
     push_status(coord, decode_atw_status(bytes(pushed)))
     assert coord.data.sensors.th_temp == 47.0
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1410,7 +1414,7 @@ async def test_aquapura_status_push_th_temp_follows_box_bottom_issue225(hass):
     assert coord.data.sensors.th_temp == 45.0
     assert coord.data.sensors.twin_temp == 0.0
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1442,7 +1446,7 @@ async def test_kjrh120l_status_push_t4_follows_pushed_outdoor_issue225(hass):
     push_status(coord, decode_its_status(bytes(pushed)))
     assert coord.data.sensors.t4_temp is None
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
 
 
@@ -1457,5 +1461,94 @@ async def test_standard_status_push_leaves_sensors_unchanged_issue225(hass):
     assert coord.data.sensors is sensors
     assert coord.data.status.mode == 1
 
-    coord._cancel_push_status_watchdog()
+    coord.push_supervisor.cancel_status_watchdog()
     await coord.async_shutdown()
+
+
+def test_transport_cleans_up_credentials_on_connect_and_teardown_errors() -> None:
+    """MqttBrokerTransport owns its temp cert dir and wipes it on any error (#515)."""
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from custom_components.iletcomfort import mqtt as mqtt_mod
+    from custom_components.iletcomfort.api import AppCert
+    from custom_components.iletcomfort.mqtt import MqttBrokerTransport
+    from custom_components.iletcomfort.mqtt_credentials import MaterializedCredentials
+
+    cert = AppCert(private_key="KEY", certificate_pem="CERT", endpoint="broker", port=8883)
+
+    # 1) Failure during connect() wipes the materialized temp directory.
+    created_dirs: list[str] = []
+    real_mat = MaterializedCredentials
+
+    def _track_mat(c: AppCert) -> MaterializedCredentials:
+        creds = real_mat(c)
+        created_dirs.append(creds.tmpdir.name)
+        return creds
+
+    transport = MqttBrokerTransport(
+        region="eu",
+        appliance_code="APPL1",
+        on_status=lambda _s: None,
+        on_connected_change=lambda _c: None,
+    )
+    fake_client = MagicMock()
+    fake_client.connect.side_effect = OSError("broker unreachable")
+    with (
+        patch(
+            "custom_components.iletcomfort.mqtt.MaterializedCredentials",
+            side_effect=_track_mat,
+        ),
+        patch("custom_components.iletcomfort.mqtt.build_tls_context", return_value=object()),
+        patch("custom_components.iletcomfort.mqtt.mqtt.Client", return_value=fake_client),
+        pytest.raises(OSError, match="broker unreachable"),
+    ):
+        transport.connect(cert)
+    assert len(created_dirs) == 1
+    assert not os.path.exists(created_dirs[0])
+    assert transport.credentials is None
+
+    # 2) Failure during teardown() still wipes the owned temp directory.
+    fake_ok = MagicMock()
+    fake_ok.disconnect.side_effect = RuntimeError("disconnect boom")
+    with (
+        patch(
+            "custom_components.iletcomfort.mqtt.MaterializedCredentials",
+            side_effect=_track_mat,
+        ),
+        patch("custom_components.iletcomfort.mqtt.build_tls_context", return_value=object()),
+        patch("custom_components.iletcomfort.mqtt.mqtt.Client", return_value=fake_ok),
+    ):
+        transport.connect(cert)
+    assert len(created_dirs) == 2
+    assert os.path.exists(created_dirs[1])
+    with pytest.raises(RuntimeError, match="disconnect boom"):
+        transport.teardown()
+    assert not os.path.exists(created_dirs[1])
+    assert transport.credentials is None
+
+    # 3) _on_message parses JSON and hex at most once per incoming message.
+    from custom_components.iletcomfort.protocols.codecs import build_c3_frame
+
+    energy_payload = json.dumps(
+        {"messageType": "status", "data": {"commandHex": build_c3_frame(0x03, bytes([0x04] + [0] * 14))}}
+    ).encode("utf-8")
+    seen_energy: list[bytes] = []
+    t_msg = MqttBrokerTransport(
+        region="eu",
+        appliance_code="APPL1",
+        on_status=lambda _s: None,
+        on_energy=lambda body, _ret: seen_energy.append(body),
+        on_connected_change=lambda _c: None,
+    )
+    with (
+        patch.object(mqtt_mod.json, "loads", wraps=mqtt_mod.json.loads) as spy_loads,
+        patch.object(
+            mqtt_mod, "parse_hex_response", wraps=mqtt_mod.parse_hex_response
+        ) as spy_hex,
+    ):
+        t_msg._on_message(None, None, SimpleNamespace(payload=energy_payload, retain=False))
+    assert len(seen_energy) == 1
+    assert spy_loads.call_count == 1
+    assert spy_hex.call_count == 1

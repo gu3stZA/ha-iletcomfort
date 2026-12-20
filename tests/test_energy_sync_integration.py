@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import issue_registry as ir
 
+from custom_components.iletcomfort import coordinator as coordinator_mod
 from custom_components.iletcomfort import energy_sync
 from custom_components.iletcomfort.api import ITSSensors, ITSStatus
 from custom_components.iletcomfort.const import (
@@ -301,11 +302,13 @@ def mock_dollin_client() -> Any:
         patch("custom_components.iletcomfort.coordinator.asyncio.sleep", new=AsyncMock()),
     ):
         client = cls.return_value
-        client.load_token.return_value = True
         client.access_token = "token-1"
+        client.async_login = AsyncMock(return_value={"accessToken": "token-1"})
         client.async_query_sensors = AsyncMock(return_value=ITSSensors())
         client.async_query_status = AsyncMock(return_value=ITSStatus())
-        client.list_appliances.return_value = [{"applianceCode": APPLIANCE_CODE, "sn": SERIAL, "sn8": "UNKNOWN8"}]
+        client.async_list_appliances = AsyncMock(
+            return_value=[{"applianceCode": APPLIANCE_CODE, "sn": SERIAL, "sn8": "UNKNOWN8"}]
+        )
         yield client
 
 
@@ -317,15 +320,14 @@ async def test_setup_starts_the_sync_and_unload_stops_it(
     built: list[FakeEnergyClient] = []
 
     def factory(
-        session: Any, region: str, token_provider: Any, **_kwargs: Any
+        region: str, token_provider: Any, **_kwargs: Any
     ) -> FakeEnergyClient:
-        assert session is None  # the energy client has its own requests session (note 4)
         assert token_provider() == "token-1"  # the coordinator's token (note 1)
         built.append(FakeEnergyClient(token_provider, start_date="2026-06-19"))
         return built[0]
 
     with (
-        patch.object(energy_sync, "EnergyCloudClient", side_effect=factory),
+        patch.object(coordinator_mod, "EnergyCloudClient", side_effect=factory),
         patch.object(energy_sync, "RecorderStatisticsStore", side_effect=lambda hass: MemoryStore()),
         patch.object(energy_sync, "_recorder_loaded", return_value=True),
         patch.object(energy_sync, "_default_sleep", new=AsyncMock()),
@@ -336,7 +338,8 @@ async def test_setup_starts_the_sync_and_unload_stops_it(
         assert hass.services.has_service(DOMAIN, energy_sync.SERVICE_IMPORT_ENERGY_HISTORY)
         assert built and built[0].calls
         coordinator = hass.data[DOMAIN][entry.entry_id]
-        assert coordinator.energy_sync is not None
+        sync = coordinator.energy_sync
+        assert sync is not None
 
         ir.async_create_issue(
             hass, DOMAIN, f"{energy_sync.REPAIR_REGION}_{entry.entry_id}",
@@ -345,7 +348,7 @@ async def test_setup_starts_the_sync_and_unload_stops_it(
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert built[0].closed
+    assert sync._stopping
     assert ir.async_get(hass).async_get_issue(DOMAIN, f"{energy_sync.REPAIR_REGION}_{entry.entry_id}") is None
 
 
@@ -414,13 +417,13 @@ async def test_a_failed_platform_unload_keeps_the_sync_running(
     built: list[FakeEnergyClient] = []
 
     def factory(
-        session: Any, region: str, token_provider: Any, **_kwargs: Any
+        region: str, token_provider: Any, **_kwargs: Any
     ) -> FakeEnergyClient:
         built.append(FakeEnergyClient(token_provider, start_date="2026-06-19"))
         return built[0]
 
     with (
-        patch.object(energy_sync, "EnergyCloudClient", side_effect=factory),
+        patch.object(coordinator_mod, "EnergyCloudClient", side_effect=factory),
         patch.object(energy_sync, "RecorderStatisticsStore", side_effect=lambda hass: MemoryStore()),
         patch.object(energy_sync, "_recorder_loaded", return_value=True),
         patch.object(energy_sync, "_default_sleep", new=AsyncMock()),
@@ -431,13 +434,13 @@ async def test_a_failed_platform_unload_keeps_the_sync_running(
             assert not await hass.config_entries.async_unload(entry.entry_id)
 
         sync = hass.data[DOMAIN][entry.entry_id].energy_sync
-        assert not built[0].closed
+        assert not sync._stopping
         built[0].calls.clear()
         await sync.async_run()
         assert built[0].calls  # the sync still runs
         # HA keeps the entry in FAILED_UNLOAD and refuses a second unload.
         await sync.async_stop()
-    assert built[0].closed
+    assert sync._stopping
 
 
 async def test_unload_during_a_running_backfill(
@@ -454,13 +457,13 @@ async def test_unload_during_a_running_backfill(
         await never.wait()
 
     def factory(
-        session: Any, region: str, token_provider: Any, **_kwargs: Any
+        region: str, token_provider: Any, **_kwargs: Any
     ) -> FakeEnergyClient:
         built.append(FakeEnergyClient(token_provider, start_date="2026-01-01"))
         return built[0]
 
     with (
-        patch.object(energy_sync, "EnergyCloudClient", side_effect=factory),
+        patch.object(coordinator_mod, "EnergyCloudClient", side_effect=factory),
         patch.object(energy_sync, "RecorderStatisticsStore", side_effect=lambda hass: MemoryStore()),
         patch.object(energy_sync, "_recorder_loaded", return_value=True),
         patch.object(energy_sync, "_default_sleep", new=blocking_sleep),
@@ -468,13 +471,14 @@ async def test_unload_during_a_running_backfill(
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await started.wait()
+        sync = hass.data[DOMAIN][entry.entry_id].energy_sync
         progress = entry.data.get("energy_backfill_day")
 
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done(wait_background_tasks=True)
 
     reload.assert_not_called()
-    assert built[0].closed
+    assert sync._stopping
     assert entry.data.get("energy_backfill_day") == progress
     assert entry.entry_id not in hass.data.get(DOMAIN, {})
 

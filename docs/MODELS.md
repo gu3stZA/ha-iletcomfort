@@ -8,7 +8,7 @@ Unknown models default to the **Standard** layout so they can never be corrupted
 
 | `sn8` | Controller / family | Examples | Read | Control |
 |---|---|---|---|---|
-| `171H120F` | [KJRH-120F (ATW)](#171h120f-kjrh-120f-air-to-water-units) | Rotenso Aquami, Hyundai HPSI-Split, Galmet, Kanion, Kaisai, Airwell, Nordis, Kosner, Inventor, Italtherm | Full (`0x01`/`0x10`/`0x0A`/`0x05`/`0x07` + optional `0x04` push) | Opt-in C3 control (Heat/Cool/Off, Zone 1/2, DHW, Fast DHW, curves, Silent, ECO) |
+| `171H120F`, `000H120F` | [KJRH-120F (ATW)](#171h120f-kjrh-120f-air-to-water-units) | Rotenso Aquami, Hyundai HPSI-Split, Galmet, Kanion, Kaisai, Airwell, Nordis, Kosner, Inventor, Italtherm | Full (`0x01`/`0x10`/`0x0A`/`0x05`/`0x07` + optional `0x04` push) | Opt-in C3 control (Heat/Cool/Off, Zone 1/2, DHW, Fast DHW, curves, Silent, ECO) |
 | `17100003` | [KJRH-120L](#17100003-kjrh-120l-controller) | Solius Aerobox, Keramys | Status & sensors | Zone 1 power/target/mode/curve, DHW power/target/Fast DHW/TBH, Silent & level |
 | `17100007` | [KJRH-120L2](#17100007-kjrh-120l2-controller) | Kaisai KHC-12RY3-B | Page reads (`0x2010`/`0x2F10`/`0x2F12`) | Zone 1 power & target temperature (other settings app-only) |
 | `17186T3A` | [KJR-86T3](#17186t3a-kjr-86t3-dhw-controller) | Aquapura DHW variant | Table reads (`500`/`900`/`1000`) | Power, DHW setpoint, Boost (Eco/Disparo) & Silent Mode (Level 1) |
@@ -18,11 +18,12 @@ Unknown models default to the **Standard** layout so they can never be corrupted
 
 ## `171H120F` (KJRH-120F air-to-water units)
 
-Units whose diagnostics show `sn8` **`171H120F`** report the standard Midea C3
-status layout. They get a read-only **Hot Water** entity, and the **Heat Pump**
-climate shows Zone-1 Heat/Off. The climate attributes `zone1_water_target` and
-`room_target` show both setpoint fields the unit reports; please mention which
-one matches the official app when you report an issue (#124).
+Units whose diagnostics show `sn8` **`171H120F`** or **`000H120F`** (Kaisai
+KJRH-120F variant, #556) report the standard Midea C3 status layout. They get a
+read-only **Hot Water** entity, and the **Heat Pump** climate shows Zone-1
+Heat/Off. The climate attributes `zone1_water_target` and `room_target` show
+both setpoint fields the unit reports; please mention which one matches the
+official app when you report an issue (#124).
 
 ### Diagnostic sensors (`0x10` / `0x0A`)
 
@@ -51,7 +52,7 @@ or `room_target` in room mode) matches the official app. Then:
 | **Zone 2** (climate) | Zone-2 Heat/Off and water setpoint (added automatically on dual-zone units) |
 | **Hot Water** (water heater) | DHW on/off and target temperature (when supported by the unit) |
 | **Fast DHW** (switch) | Fast DHW boost on/off (when supported by the unit) |
-| **Weather Curve** / **Zone 2 Weather Curve** (switches) | Zone-1 (and Zone-2 on dual-zone units) weather-compensation curve on/off |
+| **Weather Curve** / **Zone 2 Weather Curve** (switches) | Zone-1 (and Zone-2 on dual-zone units) weather-compensation curve on/off. While a zone's weather curve is on in water-temperature mode, manual water setpoint writes for that zone are refused (matching the official app and wired controller) |
 | **Silent Mode** (select / switch) | Off, Level 1, or Level 2 (Super Silent) via `select.*_silent_mode`, or on/off via `switch.*_silent_mode`; the unit's own schedules are kept |
 | **ECO Mode** (switch) | On/off (reads live `0x07` ECO state when supported); the unit's own schedules are kept |
 

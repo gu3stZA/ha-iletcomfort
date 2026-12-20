@@ -256,15 +256,12 @@ async def test_diagnostics_push_block_without_push(hass: HomeAssistant) -> None:
 async def test_rotator_reports_certificate_expiry_and_clears_it_on_stop() -> None:
     expires = datetime(2027, 1, 1, tzinfo=UTC)
     cert = AppCert(private_key="k", certificate_pem="pem", endpoint="e", port=8883)
-    creds = MagicMock()
     rotator: MqttCredentialRotator[object] = MqttCredentialRotator(
         get_certificate=AsyncMock(return_value=cert),
         connect=AsyncMock(return_value=object()),
         retire=AsyncMock(),
         schedule_later=MagicMock(),
         trigger_renewal=MagicMock(),
-        materialize=AsyncMock(return_value=creds),
-        cleanup_credentials=AsyncMock(),
         expiry_fn=lambda _pem: expires,
         now_fn=lambda: datetime(2026, 12, 1, tzinfo=UTC),
     )
@@ -287,8 +284,6 @@ async def test_rotator_unreadable_expiry_is_none() -> None:
         retire=AsyncMock(),
         schedule_later=MagicMock(),
         trigger_renewal=MagicMock(),
-        materialize=AsyncMock(return_value=MagicMock()),
-        cleanup_credentials=AsyncMock(),
         expiry_fn=_bad,
     )
     await rotator.async_start()
@@ -310,12 +305,12 @@ async def test_rotation_and_poll_reauth_share_one_login() -> None:
         await asyncio.sleep(0.01)
         client.access_token = f"fresh-{logins}"
 
-    def _create_app_cert() -> AppCert:
+    async def _create_app_cert() -> AppCert:
         if client.access_token == "stale-token":
             raise AuthError("rejected", code=14005)
         return AppCert(private_key="k", certificate_pem="pem", endpoint="e", port=8883)
 
-    client.create_app_cert.side_effect = _create_app_cert
+    client.async_create_app_cert = AsyncMock(side_effect=_create_app_cert)
     session = DollinSessionManager(
         client,
         email="u@example.com",
@@ -355,8 +350,6 @@ def _rotator(
         retire=AsyncMock(),
         schedule_later=MagicMock(),
         trigger_renewal=MagicMock(),
-        materialize=AsyncMock(return_value=MagicMock()),
-        cleanup_credentials=AsyncMock(),
         expiry_fn=lambda _pem: expires,
         now_fn=lambda: datetime(2026, 12, 1, tzinfo=UTC),
         on_renewal_failed=on_renewal_failed,

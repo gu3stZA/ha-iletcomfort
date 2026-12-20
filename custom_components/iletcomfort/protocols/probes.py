@@ -25,7 +25,7 @@ class OptionalProbe:
     valid reply for this probe. ``query_label`` (optional) names the probe in
     wire-level debug logs and ``ApiError`` messages (defaults to ``label``).
     ``capability`` is the key of the session ``ProbeState`` in
-    ``DeviceCapabilities`` (#360). ``diagnostics_key`` is the key of that
+    ``OptionalProbeRunner`` (#360). ``diagnostics_key`` is the key of that
     state in the diagnostics ``probes`` block (``probes_as_dict``); it is a
     contract with the diagnostics file and must not change. With these keys
     the coordinator never names a dialect subtype (AGENTS.md §4).
@@ -69,6 +69,18 @@ class ProbeOutcome:
 # "poll" (a polled subtype, e.g. ATW 0x10), "push" (the MQTT energy frame,
 # e.g. ATW 0x04), or "undecided" (no counters from push until decided).
 CounterSource = Literal["poll", "push", "undecided"]
+
+
+@dataclass(frozen=True)
+class CounterSourceDecision:
+    """Atomic dialect counter-source proposal and finality for one poll (#314, #512).
+
+    ``source`` is the proposed counter source for this poll; ``final`` is True
+    when the outcome can no longer change for the session (latched at once).
+    """
+
+    source: CounterSource
+    final: bool
 
 
 @dataclass(frozen=True)
