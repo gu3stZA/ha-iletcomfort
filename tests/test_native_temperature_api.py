@@ -109,7 +109,9 @@ def test_no_deprecated_temperature_member_without_native(cls: type, base: type) 
 @pytest.mark.parametrize(("cls", "base"), _ENTITY_CLASSES, ids=lambda c: c.__name__)
 def test_native_temperature_unit_is_celsius(cls: type, base: type) -> None:
     """The native unit is set on the class and stays Celsius."""
-    assert cls._attr_native_temperature_unit == UnitOfTemperature.CELSIUS
+    # Read through a bare instance: HA 2026.12 turns the class attribute into a
+    # cached property, so the class itself no longer returns the value.
+    assert cls.__new__(cls)._attr_native_temperature_unit == UnitOfTemperature.CELSIUS
 
 
 def _climates() -> list[tuple[str, object]]:

@@ -37,6 +37,11 @@ from custom_components.iletcomfort.switch import (
 from tests.snapshot_helpers import make_state
 
 
+def _info_field(info, name: str):
+    """Read a DeviceInfo field: HA 2026.12+ has a dataclass, older HA a dict."""
+    return info.get(name) if type(info) is dict else getattr(info, name)
+
+
 def _coordinator(hass: HomeAssistant) -> ILetComfortCoordinator:
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -74,7 +79,7 @@ def test_all_platforms_share_one_device(hass: HomeAssistant):
     expected_identifiers = {(DOMAIN, "APPL1")}
     for ent in entities:
         assert ent.device_info is not None
-        assert ent.device_info["identifiers"] == expected_identifiers
+        assert _info_field(ent.device_info, "identifiers") == expected_identifiers
 
 
 def test_device_info_uses_entry_title_and_firmware(hass: HomeAssistant):
@@ -84,10 +89,10 @@ def test_device_info_uses_entry_title_and_firmware(hass: HomeAssistant):
     info = ILetComfortSensor(coord, SENSOR_DESCRIPTIONS[0]).device_info
 
     assert info is not None
-    assert info.get("name") == "Pool Heat Pump"
-    assert info.get("manufacturer") == "iLetComfort"
-    assert info.get("model") == "171H120F"
-    assert info.get("sw_version") == "1.2.3"
+    assert _info_field(info, "name") == "Pool Heat Pump"
+    assert _info_field(info, "manufacturer") == "iLetComfort"
+    assert _info_field(info, "model") == "171H120F"
+    assert _info_field(info, "sw_version") == "1.2.3"
 
 
 def test_odu_current_sensor_exists_and_reads_scaled_amps(hass: HomeAssistant):
