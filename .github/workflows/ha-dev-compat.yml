@@ -1,7 +1,7 @@
 name: ha-dev-compat
 
 # Weekly compatibility check against the latest Home Assistant beta/dev
-# release (via pytest-homeassistant-custom-component prereleases). Complements
+# release (via the official pytest-homeassistant prereleases). Complements
 # the minimum-supported-HA floor job in tests.yml so upstream HA changes are
 # caught before release. Runs on schedule / manual dispatch only (never blocks PRs).
 
@@ -28,27 +28,35 @@ jobs:
       - name: Install uv and Python
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
+      # Home Assistant now publishes its own test kit, pytest-homeassistant, with
+      # every release and beta. pytest-homeassistant-custom-component stopped at
+      # HA 2026.10.4. Naming both packages with a beta lower bound allows
+      # prereleases for these two only, not for every dependency.
+      # Fork: LAN mode needs msmart-ng (manifest requirement).
       - name: Install latest HA beta/dev test environment
         run: |
           uv venv --no-config
-          uv pip install --no-config --prerelease=allow "pytest-homeassistant-custom-component"
-          # Re-constrain unpinned transitive dependencies (e.g. habluetooth>=4.0
-          # via home-assistant-bluetooth) to Home Assistant's own shipped
-          # package_constraints.txt so upstream transitive breaks do not fail
-          # pytest-homeassistant-custom-component fixtures (#571).
-          phacc_version=$(.venv/bin/python -c "import importlib.metadata as m; print(m.version('pytest-homeassistant-custom-component'))")
+          uv pip install --no-config \
+            "pytest-homeassistant>=2026.12.0b0" "homeassistant>=2026.12.0b0" "msmart-ng>=2025.1.0"
+          # Pin transitive dependencies (e.g. habluetooth) to the versions this
+          # Home Assistant release ships with.
+          ha_version=$(.venv/bin/python -c "import importlib.metadata as m; print(m.version('homeassistant'))")
           constraints=$(.venv/bin/python -c "import pathlib, homeassistant; print(pathlib.Path(homeassistant.__file__).parent / 'package_constraints.txt')")
-          if [ -f "$constraints" ]; then
-            uv pip install --no-config --prerelease=allow --constraints "$constraints" "pytest-homeassistant-custom-component==${phacc_version}"
-          else
-            echo "::warning::Home Assistant package_constraints.txt not found at $constraints"
-          fi
+          uv pip install --no-config --constraints "$constraints" \
+            "pytest-homeassistant==${ha_version}" "homeassistant==${ha_version}" "msmart-ng>=2025.1.0"
 
       - name: Print installed Home Assistant version
-        run: .venv/bin/python -c "import importlib.metadata as m, homeassistant.const as c; print('Home Assistant:', c.__version__, '| pytest-homeassistant-custom-component:', m.version('pytest-homeassistant-custom-component'))"
+        run: .venv/bin/python -c "import homeassistant.const as c; print('Home Assistant:', c.__version__)"
 
+      # The locked and minimum-HA jobs in tests.yml still use the old test kit,
+      # so the tests import it by its old name; switch the name in this checkout.
+      - name: Use the official test kit in the tests
+        run: grep -rl pytest_homeassistant_custom_component tests | xargs sed -i 's/pytest_homeassistant_custom_component/pytest_homeassistant/g'
+
+      # The respx plugin must stay off: it imports httpx before Home Assistant
+      # installs its alias (see the pytest-homeassistant readme).
       - name: Run pytest against latest HA beta/dev
-        run: .venv/bin/pytest tests/ -q -n auto
+        run: .venv/bin/pytest tests/ -q -n auto -p no:respx
 
       - name: Open or update compatibility failure issue
         if: failure() && github.event_name == 'schedule'
